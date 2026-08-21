@@ -1,0 +1,344 @@
+/**
+ * Painting one layer's geometry.
+ *
+ * The hot loop of the whole renderer. `skica hatchi` alone is 43,958 items, so
+ * the rules here are:
+ *
+ *  * **No `Path2D` per item.** Item geometry is replayed straight into a shared
+ *    batch `Path2D` (`replayPath` walks the flat `Float32Array` directly).
+ *  * **Run batching.** Consecutive items that resolve to the same paint are
+ *    merged into one `fill()` / `stroke()` call. Paint order inside the layer is
+ *    preserved exactly, because a batch only ever merges with the *last* one.
+ *    On the sample the 43,642 pink hatch strokes collapse into a single stroke
+ *    call, which is what gets that layer under a millisecond-per-thousand.
+ *  * **Style resolution is per item but allocation-free** — only a string key.
+ */
+
+import { replayPath } from '../core/path';
+import type { LayerStyle, PlanItem } from '../types';
+import type { Ctx2D } from './canvas';
+import { rgba } from './color';
+import { blendToComposite } from './composite';
+
+/** Paint description shared by every item in a batch. */
+interface Batch {
+  kind: 'fill' | 'stroke';
+  key: string;
+  path: Path2D;
+  /** `#rrggbb` or `null` when a pattern is used. */
+  color: string | null;
+  alpha: number;
+  composite: GlobalCompositeOperation;
+  /* fill only */
+  rule: CanvasFillRule;
+  /* stroke only */
+  width: number;
+  dash: readonly number[];
+  dashPhase: number;
+  cap: CanvasLineCap;
+  join: CanvasLineJoin;
+}
+
+export interface LayerPaintOptions {
+  /** Output px per page pt — sets the hairline width. */
+  scale: number;
+  /** Item indexes replaced by a symbol sprite; never painted normally. */
+  skip?: ReadonlySet<number>;
+  /** Pattern to use when `style.fill.mode === 'texture'`. */
+  fillPattern?: CanvasPattern | null;
+  /** Per-item "does this path enclose an area" flags, keyed by item index. */
+  closedFlags?: Uint8Array;
+  /** Draw `text` items with the resolved fill colour. Default true. */
+  drawText?: boolean;
+}
+
+export interface LayerPaintStats {
+  items: number;
+  batches: number;
+  fills: number;
+  strokes: number;
+}
+
+/** `defaultStroke().color` — the sentinel for "no explicit stroke colour". */
+const DEFAULT_STROKE_COLOR = '#000000';
+
+/**
+ * Should this item be filled with the layer's *styled* fill?
+ *
+ * `fill.mode === 'none'` means "use the PDF's own paint", so only items that
+ * already fill get filled. Once a style names a fill, it also applies to
+ * source-stroked shapes — the preset in CONTRACTS §4 fills `objekti`, which is
+ * 13 stroke-only building outlines — but only when the path actually encloses
+ * an area, or the 43k open hatch segments on `skica hatchi` would each be
+ * filled with garbage.
+ */
+function wantsStyledFill(item: PlanItem, closed: boolean): boolean {
+  if (item.kind === 'fill' || item.kind === 'fillstroke') return true;
+  if (item.kind === 'stroke') return closed;
+  return false;
+}
+
+/** Resolve `stroke.mode`, inferring it from the colour when unset. */
+export function strokeUsesSourceColor(style: LayerStyle): boolean {
+  const mode = style.stroke.mode;
+  if (mode) return mode === 'source';
+  return style.stroke.color.toLowerCase() === DEFAULT_STROKE_COLOR;
+}
+
+export function paintLayerItems(
+  ctx: Ctx2D,
+  items: readonly PlanItem[],
+  style: LayerStyle,
+  options: LayerPaintOptions,
+): LayerPaintStats {
+  const { scale, skip, fillPattern, closedFlags } = options;
+  const hairline = 1 / scale;
+  const fillComposite = blendToComposite(style.fill.blend);
+  const strokeComposite = blendToComposite(style.stroke.blend);
+  const sourceStrokeColor = strokeUsesSourceColor(style);
+  const usePattern = style.fill.mode === 'texture' && fillPattern != null;
+  const styledFill = style.fill.mode !== 'none';
+  const strokeOn = style.stroke.enabled;
+  // `useSourceWidth` with an explicit non-zero width still means "use my width":
+  // presets in the wild set `width` without also clearing `useSourceWidth`.
+  const overrideWidth = !style.stroke.useSourceWidth || style.stroke.width > 0;
+  const styleDash = style.stroke.dash.length > 0 ? style.stroke.dash : null;
+
+  const batches: Batch[] = [];
+  const texts: PlanItem[] = [];
+  let last: Batch | null = null;
+  const stats: LayerPaintStats = { items: 0, batches: 0, fills: 0, strokes: 0 };
+
+  for (const item of items) {
+    if (skip?.has(item.index)) continue;
+    if (item.kind === 'image') continue;
+    if (item.kind === 'text') {
+      if (options.drawText !== false) texts.push(item);
+      continue;
+    }
+    if (item.path.length === 0) continue;
+    stats.items++;
+
+    const closed = closedFlags ? closedFlags[item.index] === 1 : true;
+
+    /* ---- fill ---- */
+    let fillColor: string | null = null;
+    let fillAlpha = 0;
+    if (styledFill) {
+      if (wantsStyledFill(item, closed)) {
+        fillColor = usePattern ? null : style.fill.color;
+        fillAlpha = style.fill.opacity;
+      }
+    } else if (item.fillColor && item.kind !== 'stroke') {
+      fillColor = item.fillColor;
+      fillAlpha = item.fillAlpha;
+    }
+
+    if (fillAlpha > 0) {
+      const key = `f|${fillColor ?? 'tex'}|${fillAlpha}|${item.fillRule}`;
+      if (last && last.kind === 'fill' && last.key === key) {
+        replayPath(item.path, last.path);
+      } else {
+        const path = new Path2D();
+        replayPath(item.path, path);
+        last = {
+          kind: 'fill',
+          key,
+          path,
+          color: fillColor,
+          alpha: fillAlpha,
+          composite: fillComposite,
+          rule: item.fillRule,
+          width: 0,
+          dash: [],
+          dashPhase: 0,
+          cap: 'butt',
+          join: 'miter',
+        };
+        batches.push(last);
+      }
+    }
+
+    /* ---- stroke ---- */
+    if (!strokeOn) continue;
+    const sourceStroked = item.kind === 'stroke' || item.kind === 'fillstroke';
+    const strokeColor = sourceStrokeColor
+      ? (item.strokeColor ?? (sourceStroked ? style.stroke.color : null))
+      : style.stroke.color;
+    if (!strokeColor) continue;
+    // With a source colour we only stroke what the PDF stroked; an explicit
+    // colour override also outlines source-filled shapes (buildings, water).
+    if (sourceStrokeColor && !sourceStroked) continue;
+    const strokeAlpha = (sourceStroked ? item.strokeAlpha : 1) * style.stroke.opacity;
+    if (strokeAlpha <= 0) continue;
+
+    const rawWidth = overrideWidth ? style.stroke.width : item.lineWidth;
+    const width = rawWidth > 0 ? Math.max(rawWidth, hairline) : hairline;
+    const dash = styleDash ?? (item.dash.length ? item.dash : null);
+    const dashPhase = styleDash ? 0 : item.dashPhase;
+    const dashKey = dash ? dash.join(',') + ':' + dashPhase : '';
+    const key = `s|${strokeColor}|${strokeAlpha}|${width}|${dashKey}|${item.lineCap}|${item.lineJoin}`;
+
+    if (last && last.kind === 'stroke' && last.key === key) {
+      replayPath(item.path, last.path);
+    } else {
+      const path = new Path2D();
+      replayPath(item.path, path);
+      last = {
+        kind: 'stroke',
+        key,
+        path,
+        color: strokeColor,
+        alpha: strokeAlpha,
+        composite: strokeComposite,
+        rule: 'nonzero',
+        width,
+        dash: dash ?? [],
+        dashPhase,
+        cap: item.lineCap,
+        join: item.lineJoin,
+      };
+      batches.push(last);
+    }
+  }
+
+  /* ---- flush, in the order the batches were opened ---- */
+  for (const batch of batches) {
+    ctx.globalCompositeOperation = batch.composite;
+    ctx.globalAlpha = 1;
+    if (batch.kind === 'fill') {
+      ctx.fillStyle = batch.color ? rgba(batch.color, batch.alpha) : (fillPattern as CanvasPattern);
+      if (!batch.color) ctx.globalAlpha = batch.alpha;
+      ctx.fill(batch.path, batch.rule);
+      stats.fills++;
+    } else {
+      ctx.strokeStyle = rgba(batch.color as string, batch.alpha);
+      ctx.lineWidth = batch.width;
+      ctx.lineCap = batch.cap;
+      ctx.lineJoin = batch.join;
+      if (batch.dash.length) {
+        ctx.setLineDash(batch.dash as number[]);
+        ctx.lineDashOffset = batch.dashPhase;
+      } else {
+        ctx.setLineDash([]);
+        ctx.lineDashOffset = 0;
+      }
+      ctx.stroke(batch.path);
+      stats.strokes++;
+    }
+  }
+  stats.batches = batches.length;
+
+  if (texts.length) paintText(ctx, texts, style, options.scale);
+
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.setLineDash([]);
+  return stats;
+}
+
+/**
+ * Labels are re-drawn from `text.str`, never re-rasterised from the PDF's
+ * glyphs — core deliberately keeps no font programs. Positions come from the
+ * recorded baseline, and the run is squeezed to the recorded advance width so
+ * a substituted face still lands where CAD put it.
+ */
+function paintText(ctx: Ctx2D, items: readonly PlanItem[], style: LayerStyle, scale: number): void {
+  ctx.globalCompositeOperation = blendToComposite(style.fill.blend);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  for (const item of items) {
+    const info = item.text;
+    if (!info || !info.str) continue;
+    const color =
+      style.fill.mode === 'none' ? (item.fillColor ?? item.strokeColor) : style.fill.color;
+    if (!color) continue;
+    const alpha = style.fill.mode === 'none' ? item.fillAlpha : style.fill.opacity;
+    if (alpha <= 0) continue;
+    const size = Math.max(info.fontSize, 0.5 / scale);
+    ctx.font = `${size}px ui-sans-serif, system-ui, "Helvetica Neue", Arial, sans-serif`;
+    ctx.fillStyle = rgba(color, alpha);
+    const measured = ctx.measureText(info.str).width;
+    if (info.width > 0 && measured > 0 && Math.abs(measured - info.width) / info.width > 0.08) {
+      ctx.save();
+      ctx.translate(info.x, info.y);
+      ctx.scale(info.width / measured, 1);
+      ctx.fillText(info.str, 0, 0);
+      ctx.restore();
+    } else {
+      ctx.fillText(info.str, info.x, info.y);
+    }
+  }
+}
+
+/**
+ * Does each item's path enclose an area?
+ *
+ * Computed once per document (a single pass over the flat path buffers) and
+ * consulted by {@link wantsStyledFill}. An explicit `Close` command counts, and
+ * so does a subpath whose last point lands back on its first — CAD polygons are
+ * often written out without `h`.
+ */
+export function computeClosedFlags(items: readonly PlanItem[]): Uint8Array {
+  let max = 0;
+  for (const item of items) if (item.index > max) max = item.index;
+  const flags = new Uint8Array(max + 1);
+  for (const item of items) {
+    if (item.kind === 'fill' || item.kind === 'fillstroke') {
+      flags[item.index] = 1;
+      continue;
+    }
+    if (item.path.length === 0) continue;
+    flags[item.index] = pathEnclosesArea(item.path) ? 1 : 0;
+  }
+  return flags;
+}
+
+function pathEnclosesArea(data: Float32Array): boolean {
+  let i = 0;
+  let sx = 0;
+  let sy = 0;
+  let cx = 0;
+  let cy = 0;
+  let started = false;
+  let points = 0;
+  const n = data.length;
+  while (i < n) {
+    const cmd = data[i++];
+    switch (cmd) {
+      case 0: // MoveTo
+        if (started && points > 2 && near(cx, cy, sx, sy)) return true;
+        sx = cx = data[i++];
+        sy = cy = data[i++];
+        started = true;
+        points = 1;
+        break;
+      case 1: // LineTo
+        cx = data[i++];
+        cy = data[i++];
+        points++;
+        break;
+      case 2: // CurveTo
+        i += 4;
+        cx = data[i++];
+        cy = data[i++];
+        points++;
+        break;
+      case 3: // QuadTo
+        i += 2;
+        cx = data[i++];
+        cy = data[i++];
+        points++;
+        break;
+      case 4: // Close
+        return true;
+      default:
+        return false;
+    }
+  }
+  return started && points > 2 && near(cx, cy, sx, sy);
+}
+
+function near(ax: number, ay: number, bx: number, by: number): boolean {
+  return Math.abs(ax - bx) < 1e-3 && Math.abs(ay - by) < 1e-3;
+}

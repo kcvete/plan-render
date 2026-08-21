@@ -260,6 +260,18 @@ export interface StrokeStyle {
   blend: BlendMode;
   /** When true, use the width recorded in the PDF instead of `width`. */
   useSourceWidth: boolean;
+  /**
+   * Additive (engine): where the stroke colour comes from.
+   *
+   * `'source'` keeps the item's own PDF `strokeColor` (falling back to `color`
+   * when the item has none); `'color'` always overrides with `color`.
+   *
+   * When **unset** the engine infers it: `color` still at the `defaultStroke()`
+   * value `#000000` reads as `'source'` (so an un-styled project reproduces the
+   * PDF), anything else reads as `'color'` (so a preset that only names a colour
+   * just works). Set it explicitly to force black.
+   */
+  mode?: 'source' | 'color';
 }
 
 export interface ShadowStyle {
@@ -487,6 +499,22 @@ export interface TreeSprite {
 
 /** `src/assets/sprites.ts#generateTreeSprites`. */
 export type GenerateTreeSprites = (req: SpriteRequest) => Promise<TreeSprite[]>;
+
+/**
+ * The pair of generators the engine needs, bundled so it can be injected.
+ *
+ * `src/engine` must not import `src/assets` directly (module boundary), so it
+ * ships fallback art and exposes `setAssetProvider(provider)`. The integrator
+ * hands it the real implementation once:
+ *
+ * ```ts
+ * setAssetProvider({ generateTexture, generateTreeSprites });
+ * ```
+ */
+export interface AssetProvider {
+  generateTexture: GenerateTexture;
+  generateTreeSprites: GenerateTreeSprites;
+}
 
 /* ------------------------------------------------------------------ */
 /* UI contract (src/ui/*)                                              */
