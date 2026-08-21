@@ -44,7 +44,7 @@ export const moody: Preset = {
     grain: 0.03,
     seed: 11,
   },
-  post: { exposure: 0.02, contrast: 0.06, saturation: -0.04, temperature: 0.08 },
+  post: { exposure: 0.02, contrast: 0.07, saturation: 0.02, temperature: 0.02 },
   layers: {
     // Start from "nothing paints" — CAD linework is black and would muddy the
     // render. Each layer below opts its stroke back in.
@@ -58,8 +58,8 @@ export const moody: Preset = {
       fill: {
         mode: 'texture',
         textureId: 'sage',
-        color: '#9aa882',
-        tint: 0.15,
+        color: '#94a877',
+        tint: 0.45,
         scale: 1.6,
         rotation: 0,
         opacity: 1,
@@ -91,19 +91,19 @@ export const moody: Preset = {
         opacity: 0.9,
         blend: 'multiply',
       },
-      effects: { feather: 1.2, grain: 0.05, grainScale: 1.4 },
+      effects: { feather: 2.6, grain: 0.05, grainScale: 1.4 },
       stroke: { enabled: false },
     },
 
     // Base sketch: the tan field/vineyard hatching plus the black linework.
     // Only the light sandy lines survive.
     'skica': {
-      opacity: 0.55,
+      opacity: 0.4,
       stroke: {
         enabled: true,
-        color: '#c9bb92',
-        width: 0.5,
-        opacity: 0.75,
+        color: '#cbbe98',
+        width: 0.45,
+        opacity: 0.5,
         useSourceWidth: false,
       },
       fill: { mode: 'color', color: '#d6c79a', opacity: 0.7 },
@@ -137,16 +137,16 @@ export const moody: Preset = {
       fill: {
         mode: 'texture',
         textureId: 'water',
-        color: '#7f95a6',
-        tint: 0.6,
+        color: '#8399a9',
+        tint: 0.92,
         scale: 1.3,
         opacity: 1,
       },
       stroke: {
         enabled: true,
-        color: '#5e7385',
-        width: 0.7,
-        opacity: 0.8,
+        color: '#6b8193',
+        width: 0.6,
+        opacity: 0.65,
         useSourceWidth: false,
       },
       effects: {
@@ -234,8 +234,8 @@ export const moody: Preset = {
       symbols: {
         mode: 'trees',
         spriteSet: 'mixed',
-        scale: 1.18,
-        scaleJitter: 0.28,
+        scale: 1.26,
+        scaleJitter: 0.3,
         rotationJitter: 1,
         positionJitter: 0.08,
         seed: 20240521,

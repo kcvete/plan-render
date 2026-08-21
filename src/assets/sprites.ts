@@ -97,7 +97,10 @@ const SETS: Record<Exclude<SpriteSetId, 'mixed'>, SpriteSetDef> = {
   olive: {
     label: 'Olive',
     description: 'Silvery grey-green Mediterranean crowns.',
-    greens: ['#4f6144', '#5e7150', '#6d8160', '#7f9270', '#94a586'],
+    // Warm-leaning grey-greens. A cooler set (more blue) reads as slate rather
+    // than foliage once it sits on the sage ground — see samples/STYLE-NOTE.md,
+    // which puts canopies in the #4f6a3a..#7a9a55 range.
+    greens: ['#55663d', '#657548', '#758457', '#899669', '#9daa7e'],
     radiusFrac: [0.72, 0.82],
     clumps: [7, 12],
     spread: 0.48,

@@ -1,50 +1,94 @@
 /**
- * Playwright screenshot harness.
+ * Playwright screenshot + benchmark harness.
  *
- *   npm run screenshot                 # -> out/demo.png
- *   npm run screenshot -- --preset moody --dpi 150 --out out/moody.png
+ *   npm run screenshot                          # the standard three shots
+ *   npm run screenshot -- --preset flat --dpi 150 --out out/flat.png
+ *   npm run screenshot -- --bench               # + time a 200 dpi export
  *
- * Boots the Vite dev server, drives the app through the `window.planRender`
- * API declared in `src/main.ts`, and writes a PNG.
+ * Boots the Vite dev server, opens the app with `?sample=1` so it loads
+ * `samples/tloris.pdf` on its own, and drives everything through the
+ * `window.planRender` API declared in `src/main.ts`.
  *
- * Until `applyPreset` / `exportPng` exist on that API (they arrive with
- * src/engine + src/ui), the harness falls back to screenshotting the preview
- * canvas, so it stays runnable throughout the build-out.
+ * With no `--preset` it runs the default suite:
+ *   out/demo-moody.png   the Moody preset, exported at `--dpi`
+ *   out/demo-flat.png    the Flat preset, same size
+ *   out/ui.png           a full-page screenshot of the app chrome
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Browser } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 interface Args {
-  preset: string;
+  preset: string | null;
   dpi: number;
-  out: string;
+  out: string | null;
   timeout: number;
+  bench: boolean;
+  benchDpi: number;
 }
 
 function parseArgs(argv: string[]): Args {
-  const get = (flag: string, fallback: string): string => {
+  const get = (flag: string): string | null => {
     const i = argv.indexOf(`--${flag}`);
-    return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
+    return i >= 0 && argv[i + 1] ? (argv[i + 1] as string) : null;
   };
   return {
-    preset: get('preset', 'moody'),
-    dpi: Number(get('dpi', '96')),
-    out: get('out', 'out/demo.png'),
-    timeout: Number(get('timeout', '180000')),
+    preset: get('preset'),
+    dpi: Number(get('dpi') ?? '96'),
+    out: get('out'),
+    timeout: Number(get('timeout') ?? '300000'),
+    bench: argv.includes('--bench'),
+    benchDpi: Number(get('bench-dpi') ?? '200'),
   };
 }
 
-// `window.planRender` is typed by the `declare global` block in src/main.ts.
+async function writeDataUrl(dataUrl: string, outPath: string): Promise<number> {
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  const bytes = Uint8Array.from(Buffer.from(base64, 'base64'));
+  await mkdir(dirname(outPath), { recursive: true });
+  await writeFile(outPath, bytes);
+  return bytes.byteLength;
+}
+
+/** Apply a preset and write its PNG export. Returns [ms, bytes]. */
+async function shootPreset(
+  page: Page,
+  preset: string,
+  dpi: number,
+  outPath: string,
+): Promise<void> {
+  const { dataUrl, applyMs, exportMs, renderMs } = await page.evaluate(
+    async ({ preset, dpi }: { preset: string; dpi: number }) => {
+      const api = window.planRender;
+      const t0 = performance.now();
+      await api.applyPreset(preset);
+      const applyMs = performance.now() - t0;
+      const t1 = performance.now();
+      const dataUrl = await api.exportPng(dpi);
+      return {
+        dataUrl,
+        applyMs,
+        exportMs: performance.now() - t1,
+        renderMs: api.timings.renderMs,
+      };
+    },
+    { preset, dpi },
+  );
+  const bytes = await writeDataUrl(dataUrl, outPath);
+  console.log(
+    `  ${preset.padEnd(10)} preview ${renderMs.toFixed(0).padStart(5)} ms` +
+      ` · apply ${applyMs.toFixed(0).padStart(5)} ms` +
+      ` · export@${dpi} ${exportMs.toFixed(0).padStart(6)} ms` +
+      ` · ${(bytes / 1e6).toFixed(1)} MB -> ${outPath.replace(projectRoot + '/', '')}`,
+  );
+}
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  const outPath = resolve(projectRoot, args.out);
-  await mkdir(dirname(outPath), { recursive: true });
 
   let server: ViteDevServer | null = null;
   let browser: Browser | null = null;
@@ -56,42 +100,85 @@ async function main(): Promise<void> {
     if (!url) throw new Error('vite did not report a local URL');
     console.log(`dev server ${url}`);
 
-    browser = await chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
+    browser = await chromium.launch({
+      args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+    });
+    const page = await browser.newPage({
+      viewport: { width: 1680, height: 1050 },
+      deviceScaleFactor: 1,
+    });
     page.on('console', (m) => {
       if (m.type() === 'error') console.error(`[page] ${m.text()}`);
     });
     page.on('pageerror', (e) => console.error(`[page] ${e.message}`));
 
-    await page.goto(url, { waitUntil: 'load', timeout: args.timeout });
+    const t0 = Date.now();
+    await page.goto(`${url}?sample=1`, { waitUntil: 'load', timeout: args.timeout });
     await page.waitForFunction(() => window.planRender?.ready === true, undefined, {
       timeout: args.timeout,
     });
+    const loadMs = await page.evaluate(() => window.planRender.timings.loadMs);
+    const stats = await page.evaluate(() => {
+      const d = window.planRender.doc;
+      return d
+        ? { layers: d.layers.length, items: d.items.length, ms: d.stats.ms }
+        : null;
+    });
+    console.log(
+      `loaded in ${Date.now() - t0} ms (pdf parse ${loadMs.toFixed(0)} ms, ` +
+        `${stats?.layers ?? 0} layers, ${(stats?.items ?? 0).toLocaleString()} items)`,
+    );
 
-    const applied = await page.evaluate(async (preset: string) => {
-      const api = window.planRender;
-      if (typeof api.applyPreset !== 'function') return false;
-      await api.applyPreset(preset);
-      return true;
-    }, args.preset);
-    if (!applied) {
-      console.warn(`planRender.applyPreset() not implemented yet — capturing the raw preview`);
-    }
-
-    const dataUrl = await page.evaluate(async (dpi: number) => {
-      const api = window.planRender;
-      if (typeof api.exportPng === 'function') return api.exportPng(dpi);
-      return null;
-    }, args.dpi);
-
-    if (dataUrl) {
-      const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-      await writeFile(outPath, Uint8Array.from(Buffer.from(base64, 'base64')));
+    if (args.preset) {
+      await shootPreset(
+        page,
+        args.preset,
+        args.dpi,
+        resolve(projectRoot, args.out ?? `out/demo-${args.preset}.png`),
+      );
     } else {
-      const canvas = page.locator('#preview');
-      await canvas.screenshot({ path: outPath });
+      await shootPreset(page, 'moody', args.dpi, resolve(projectRoot, 'out/demo-moody.png'));
+      await shootPreset(page, 'flat', args.dpi, resolve(projectRoot, 'out/demo-flat.png'));
+
+      // Back to Moody for the UI shot — that is the app's showcase state.
+      await page.evaluate(async () => {
+        await window.planRender.applyPreset('moody');
+      });
+      await page.waitForTimeout(400);
+      const uiPath = resolve(projectRoot, 'out/ui.png');
+      await mkdir(dirname(uiPath), { recursive: true });
+      await page.screenshot({ path: uiPath });
+      console.log(`  ui         -> out/ui.png`);
     }
-    console.log(`wrote ${outPath}`);
+
+    /* --- benchmarks ------------------------------------------------- */
+
+    if (args.bench) {
+      const bench = await page.evaluate(async (dpi: number) => {
+        const api = window.planRender;
+        await api.applyPreset('moody');
+        // Preview: three full-quality frames, take the median.
+        const frames: number[] = [];
+        for (let i = 0; i < 3; i++) frames.push(await api.render());
+        const t0 = performance.now();
+        const dataUrl = await api.exportPng(dpi);
+        const exportMs = performance.now() - t0;
+        return {
+          frames,
+          exportMs,
+          bytes: Math.round((dataUrl.length * 3) / 4),
+          size: api.timings.exportSize,
+        };
+      }, args.benchDpi);
+      const sorted = [...bench.frames].sort((a, b) => a - b);
+      console.log(
+        `\nbench (1680×1050 viewport, swiftshader GPU)\n` +
+          `  preview frame  ${sorted[1]?.toFixed(0)} ms (median of ${bench.frames.length}: ` +
+          `${bench.frames.map((f) => f.toFixed(0)).join(', ')})\n` +
+          `  export @${args.benchDpi} dpi  ${(bench.exportMs / 1000).toFixed(1)} s for ` +
+          `${bench.size?.[0]}×${bench.size?.[1]} px, ${(bench.bytes / 1e6).toFixed(1)} MB`,
+      );
+    }
   } finally {
     await browser?.close();
     await server?.close();
