@@ -8,6 +8,11 @@ styling work depends on.
 Everything here is already compiling: `npm run typecheck` is clean, and
 `npm run dump-layers` / `npm run screenshot` both run end-to-end today.
 
+> **On the visual target:** `samples/STYLE-NOTE.md` is authoritative and
+> supersedes any "dark moody" wording in task prompts — the look is a *light*
+> sage-on-white presentation render. See §6.
+
+
 ---
 
 ## 1. Ownership
@@ -168,13 +173,18 @@ import { applyPreset, type Preset } from '../core/project';
 
 export const moody: Preset = {
   name: 'Moody',
-  background: { mode: 'texture', textureId: 'moody-green', vignette: 0.35, grain: 0.06 },
+  // Light sage on white paper — see samples/STYLE-NOTE.md, §6 below.
+  background: { mode: 'color', color: '#ffffff', vignette: 0, grain: 0.03 },
   layers: {
     '*': { stroke: { enabled: false } },
-    'vegetacija': { symbols: { mode: 'trees', spriteSet: 'mixed' } },
+    'skica hatchi': { fill: { mode: 'texture', textureId: 'sage', opacity: 0.95 } },
+    'plastnice1m': { stroke: { enabled: true, color: '#f4f1e8', width: 0.6, opacity: 0.4 } },
+    'vodotoki': { fill: { mode: 'color', color: '#7f95a6' } },
+    'vegetacija': { symbols: { mode: 'trees', spriteSet: 'mixed', minRadius: 2.5 } },
+    'objekti': { fill: { mode: 'color', color: '#fbfaf7' } },
     // ...
   },
-  order: ['plastnice1m', 'skica hatchi', 'vodotoki', 'vegetacija', 'objekti'],
+  order: ['skica hatchi', 'plastnice1m', 'vodotoki', 'vegetacija', 'objekti'],
 };
 
 const project = applyPreset(doc, moody);   // -> concrete, id-keyed Project
@@ -251,8 +261,9 @@ export const generateTreeSprites: GenerateTreeSprites;
 // TreeSprite = { canopy: ImageBitmap; shadow: ImageBitmap; radius: number }
 ```
 
-* `TextureId` = `'grass' | 'moody-green' | 'meadow' | 'water' | 'soil' |
-  'gravel' | 'paper' | 'concrete' | 'canopy'`.
+* `TextureId` = `'sage' | 'grass' | 'meadow' | 'sand' | 'water' | 'soil' |
+  'gravel' | 'paper' | 'concrete' | 'canopy' | 'moody-green'`. `sage` is the one
+  the reference render leans on; `moody-green` is for the optional dark variant.
 * Textures must **tile seamlessly** (wrap noise on a torus, or mirror) and
   `size` must be a power of two so WebGL can use `REPEAT`.
 * `SpriteSetId` = `'broadleaf' | 'conifer' | 'olive' | 'shrub' | 'mixed'`.
@@ -261,10 +272,28 @@ export const generateTreeSprites: GenerateTreeSprites;
 * Same `seed` → same bytes, every time.
 * Cache by `(kind, seed, size, color)`; generation happens once per session.
 
-Style target (`samples/ref-final.png`, `samples/ref-texture.png`): dark, mottled
-green ground; photographic-feeling broadleaf canopies with soft offset shadows;
-slate-blue water; faint pale contour lines over the top; pale, near-white
-buildings with a subtle drop shadow.
+### Style target
+
+**`samples/STYLE-NOTE.md` is authoritative and supersedes any "dark moody"
+wording in task prompts.** The look is *light*, not dark: a bright, airy,
+printed-presentation feel on WHITE paper, with a slight grain and **no dark
+vignette**. `samples/ref-final.png` is the target; `samples/ref-texture.png` is
+the ground texture to emulate.
+
+| element | target |
+| --- | --- |
+| background | white paper; soft drop shadow under the site boundary |
+| ground (`sage`) | light sage/olive mottle, base `#9aa882`, cloudy patches `#b8c4a0` / `#7f8c66`, fine grain, subtle scratches |
+| trees | photographic top-down canopies, `#4f6a3a`–`#7a9a55`, highlight NW, soft offset shadow SE, varied sizes, clusters overlap naturally |
+| water | slate blue-grey `#7f95a6` → `#5e7385`, darker at the edges, soft inner shadow |
+| contours | thin warm-grey/white lines at 35–45% opacity, over the ground texture |
+| buildings | white/pale, crisp outline, small drop shadow |
+| paths/roads | light sandy `#d9cfae` strokes |
+| fields/hatches | tan/sand `#d6c79a` fill at ~70% |
+
+The preset targeting this **must still be named `moody`** in code (the screenshot
+harness and existing wiring reference that id) even though its look is the light
+sage style. A separate dark variant may be added as `night`.
 
 ---
 

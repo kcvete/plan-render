@@ -70,7 +70,7 @@ function redraw(): void {
   if (!state.doc) return;
   const ms = drawDevPreview(canvas, state.doc, {
     scale: state.scale,
-    background: '#3a3a38',
+    background: '#ffffff',
     hidden: state.hidden,
     showCircles: state.showCircles,
   });

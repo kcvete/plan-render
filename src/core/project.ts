@@ -88,7 +88,7 @@ export function defaultLayerStyle(): LayerStyle {
 export function defaultBackground(): BackgroundStyle {
   return {
     mode: 'color',
-    color: '#f2efe6',
+    color: '#ffffff',
     textureId: 'paper',
     scale: 1,
     rotation: 0,

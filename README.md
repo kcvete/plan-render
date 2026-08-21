@@ -23,7 +23,8 @@ npm run dev
 
 **[`CONTRACTS.md`](CONTRACTS.md)** is the module map: who owns what, the exact
 interfaces (normative copy in `src/types.ts`), and the verified facts about the
-sample plan.
+sample plan. **[`samples/STYLE-NOTE.md`](samples/STYLE-NOTE.md)** is authoritative
+on the visual target — a light sage-on-white presentation render, not a dark one.
 
 ## Status
 

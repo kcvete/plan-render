@@ -215,17 +215,23 @@ export type BlendMode =
   | 'color'
   | 'luminosity';
 
-/** Built-in procedural texture ids (see src/assets/textures.ts). */
+/**
+ * Built-in procedural texture ids (see src/assets/textures.ts).
+ * `sage` is the ground texture the reference render uses — see
+ * `samples/STYLE-NOTE.md`, which is authoritative on the look.
+ */
 export type TextureId =
+  | 'sage'
   | 'grass'
-  | 'moody-green'
   | 'meadow'
+  | 'sand'
   | 'water'
   | 'soil'
   | 'gravel'
   | 'paper'
   | 'concrete'
-  | 'canopy';
+  | 'canopy'
+  | 'moody-green';
 
 export interface FillStyle {
   mode: 'none' | 'color' | 'texture';
