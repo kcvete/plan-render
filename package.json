@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "dump-layers": "tsx scripts/dump-layers.ts",
-    "screenshot": "tsx scripts/screenshot.ts"
+    "screenshot": "tsx scripts/screenshot.ts",
+    "test:engine": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/engine-test.ts"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
