@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "dump-layers": "tsx scripts/dump-layers.ts",
     "screenshot": "tsx scripts/screenshot.ts",
-    "preview-assets": "tsx scripts/preview-assets.ts"
+    "preview-assets": "tsx scripts/preview-assets.ts",
+    "ui-preview": "tsx scripts/ui-preview.ts"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
