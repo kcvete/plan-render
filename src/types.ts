@@ -1,0 +1,503 @@
+/**
+ * Plan Render — shared type contracts.
+ *
+ * This file is the single source of truth every module compiles against:
+ *   src/core/*    produces  PlanDocument
+ *   src/engine/*  consumes  PlanDocument + Project  -> pixels
+ *   src/ui/*      edits     Project
+ *   src/assets/*  produces  textures + sprites consumed by the engine
+ *
+ * Nothing in here may import from any other module (keep it dependency-free)
+ * so that parallel agents can rely on it without cycles.
+ */
+
+/* ------------------------------------------------------------------ */
+/* Geometry                                                            */
+/* ------------------------------------------------------------------ */
+
+/** PDF/canvas affine matrix `[a, b, c, d, e, f]`. */
+export type Matrix = readonly [number, number, number, number, number, number];
+
+/** Axis-aligned rect in *page point* coordinates (y-down, origin = top-left). */
+export interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** `[x0, y0, x1, y1]` — used where a min/max pair is more convenient. */
+export type Bounds = readonly [number, number, number, number];
+
+/* ------------------------------------------------------------------ */
+/* Path encoding                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Path commands, encoded into a flat `Float32Array` (`PathData`).
+ *
+ * Layout: `[cmd, ...args, cmd, ...args, ...]`
+ *   MoveTo  (0): x y
+ *   LineTo  (1): x y
+ *   CurveTo (2): x1 y1 x2 y2 x y     (cubic bezier)
+ *   QuadTo  (3): x1 y1 x y           (quadratic bezier)
+ *   Close   (4): —
+ *
+ * A flat array is used instead of `{op,x,y}[]` because this sample plan holds
+ * ~48k paths / millions of points; object-per-segment costs an order of
+ * magnitude more memory and GC pressure. Use {@link buildPath2D} /
+ * {@link toPathSegments} (src/core/path.ts) to consume it.
+ *
+ * All coordinates are already in **page point coordinates, y-down**
+ * (the page CTM has been applied), so a `PathData` can be handed straight to
+ * `Path2D` and drawn under a plain scale transform.
+ */
+export type PathData = Float32Array;
+
+export const PathCmd = {
+  MoveTo: 0,
+  LineTo: 1,
+  CurveTo: 2,
+  QuadTo: 3,
+  Close: 4,
+} as const;
+export type PathCmdValue = (typeof PathCmd)[keyof typeof PathCmd];
+
+/** Readable segment form, produced on demand by `toPathSegments()`. */
+export type PathSeg =
+  | { op: 'M'; x: number; y: number }
+  | { op: 'L'; x: number; y: number }
+  | { op: 'C'; x1: number; y1: number; x2: number; y2: number; x: number; y: number }
+  | { op: 'Q'; x1: number; y1: number; x: number; y: number }
+  | { op: 'Z' };
+
+/* ------------------------------------------------------------------ */
+/* Document model (produced by src/core/pdfLayers.ts)                  */
+/* ------------------------------------------------------------------ */
+
+/** A PDF optional-content group (OCG), i.e. a CAD layer. */
+export interface PlanLayer {
+  /** pdf.js OCG object id, e.g. `"213R"`. Stable within one loaded document. */
+  id: string;
+  /** Human name from the PDF, e.g. `"vegetacija"`. May be duplicated. */
+  name: string;
+  /** Initial visibility from the PDF's default optional-content config. */
+  visible: boolean;
+  /** Index in `PlanDocument.layers` — also the default paint order. */
+  order: number;
+  /** Number of items in `PlanDocument.items` carrying this layer id. */
+  itemCount: number;
+}
+
+/** Synthetic layer id for content that sits outside any `/OC … BDC` block. */
+export const NO_LAYER = 'none' as const;
+
+export type ItemKind = 'fill' | 'stroke' | 'fillstroke' | 'text' | 'image';
+
+/** A near-circular closed subpath — the hook for tree-symbol replacement. */
+export interface CircleInfo {
+  cx: number;
+  cy: number;
+  /** Mean radius (page pt). */
+  r: number;
+  rx: number;
+  ry: number;
+  /** 0..1, how well the outline fits a circle (1 = perfect). */
+  circularity: number;
+}
+
+/** One drawing operation extracted from the page content stream. */
+export interface PlanItem {
+  /** Position in the original content stream (paint order). */
+  index: number;
+  /** OCG id, or {@link NO_LAYER}. */
+  layerId: string;
+  kind: ItemKind;
+  /** Flat path data in page pt, y-down. Empty for `text` / `image`. */
+  path: PathData;
+  /** Fill winding rule for `fill` / `fillstroke`. */
+  fillRule: 'nonzero' | 'evenodd';
+  /** `#rrggbb`, or null when the item does not fill. */
+  fillColor: string | null;
+  /** `#rrggbb`, or null when the item does not stroke. */
+  strokeColor: string | null;
+  /** Constant alpha from the graphics state (`ca` / `CA`). */
+  fillAlpha: number;
+  strokeAlpha: number;
+  /** Stroke width already scaled into page pt (0 means "thinnest line"). */
+  lineWidth: number;
+  /** Dash pattern in page pt; empty = solid. */
+  dash: number[];
+  dashPhase: number;
+  lineCap: CanvasLineCap;
+  lineJoin: CanvasLineJoin;
+  /** Tight-ish bbox in page pt (control-point hull for beziers). */
+  bbox: Rect;
+  /** True when `circle` is non-null. Convenience mirror for filtering. */
+  isCircleLike: boolean;
+  /** Set for near-circular closed paths (candidate tree canopies). */
+  circle: CircleInfo | null;
+  /** Only for `kind === 'text'`. */
+  text?: PlanTextInfo;
+  /** Only for `kind === 'image'`. */
+  image?: PlanImageInfo;
+}
+
+export interface PlanTextInfo {
+  str: string;
+  /** Effective glyph height in page pt. */
+  fontSize: number;
+  /** Text baseline start point, page pt. */
+  x: number;
+  y: number;
+  /** Advance width in page pt. */
+  width: number;
+  fontName: string;
+}
+
+export interface PlanImageInfo {
+  /** Source pixel dimensions, when known. */
+  width: number;
+  height: number;
+  /** pdf.js object id, if the bitmap needs fetching later. */
+  objId: string | null;
+  isMask: boolean;
+}
+
+/** Page geometry, in points. */
+export interface PageSize {
+  width: number;
+  height: number;
+  /** `/Rotate` normalised to 0 | 90 | 180 | 270. */
+  rotation: number;
+}
+
+/** Everything `src/core/pdfLayers.ts` hands to the engine. */
+export interface PlanDocument {
+  pageSize: PageSize;
+  layers: PlanLayer[];
+  items: PlanItem[];
+  /** Lookup helper: layer id -> layer. */
+  layerById: Map<string, PlanLayer>;
+  /** Extraction diagnostics — surfaced by scripts/dump-layers.ts. */
+  stats: PlanStats;
+}
+
+export interface PlanStats {
+  /** Number of `/OC … BDC` blocks seen in the content stream. */
+  ocBlocks: number;
+  /** Ops in the operator list. */
+  opCount: number;
+  /** Items dropped because they were clip-only (`W n`) or empty. */
+  skipped: number;
+  /** Milliseconds spent extracting. */
+  ms: number;
+}
+
+/* ------------------------------------------------------------------ */
+/* Styling model (consumed by src/engine/*, edited by src/ui/*)        */
+/* ------------------------------------------------------------------ */
+
+/** Canvas/WebGL composite modes we support. Subset of `GlobalCompositeOperation`. */
+export type BlendMode =
+  | 'normal'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'color-burn'
+  | 'color-dodge'
+  | 'soft-light'
+  | 'hard-light'
+  | 'hue'
+  | 'saturation'
+  | 'color'
+  | 'luminosity';
+
+/** Built-in procedural texture ids (see src/assets/textures.ts). */
+export type TextureId =
+  | 'grass'
+  | 'moody-green'
+  | 'meadow'
+  | 'water'
+  | 'soil'
+  | 'gravel'
+  | 'paper'
+  | 'concrete'
+  | 'canopy';
+
+export interface FillStyle {
+  mode: 'none' | 'color' | 'texture';
+  /** `#rrggbb`. Used when `mode==='color'`, and tints the texture otherwise. */
+  color: string;
+  textureId: TextureId;
+  /** Texture tile scale multiplier (1 = native tile size). */
+  scale: number;
+  /** Texture rotation, degrees. */
+  rotation: number;
+  /** 0..1. */
+  opacity: number;
+  blend: BlendMode;
+  /** 0..1 strength of `color` tinting applied over a texture. */
+  tint: number;
+}
+
+export interface StrokeStyle {
+  enabled: boolean;
+  color: string;
+  /** Page pt. `0` = hairline (1 device px). */
+  width: number;
+  /** Page pt; empty = solid. */
+  dash: number[];
+  opacity: number;
+  blend: BlendMode;
+  /** When true, use the width recorded in the PDF instead of `width`. */
+  useSourceWidth: boolean;
+}
+
+export interface ShadowStyle {
+  enabled: boolean;
+  /** Page pt. */
+  blur: number;
+  offsetX: number;
+  offsetY: number;
+  color: string;
+  opacity: number;
+}
+
+export interface EffectStyle {
+  /** Gaussian blur applied to the layer's alpha edge, page pt. 0 = off. */
+  feather: number;
+  innerShadow: ShadowStyle;
+  dropShadow: ShadowStyle;
+  /** 0..1 monochrome noise mixed into the layer. */
+  grain: number;
+  /** Grain granularity in page pt (1 = per-pixel-ish). */
+  grainScale: number;
+}
+
+/** Procedural sprite families (see src/assets/sprites.ts). */
+export type SpriteSetId = 'broadleaf' | 'conifer' | 'olive' | 'shrub' | 'mixed';
+
+export interface SymbolStyle {
+  mode: 'none' | 'trees';
+  spriteSet: SpriteSetId;
+  /** Multiplier applied to the detected circle radius. */
+  scale: number;
+  /** 0..1 random size variation. */
+  scaleJitter: number;
+  /** 0..1 random rotation amount (1 = full 360°). */
+  rotationJitter: number;
+  /** Random position wobble, fraction of radius. */
+  positionJitter: number;
+  shadow: ShadowStyle;
+  /** Deterministic RNG seed so re-renders are stable. */
+  seed: number;
+  /** Only replace circles whose radius is within these page-pt bounds. */
+  minRadius: number;
+  maxRadius: number;
+  /** When set, only circles whose source fill matches one of these `#rrggbb`. */
+  colorFilter: string[] | null;
+}
+
+export interface LayerStyle {
+  /** Master switch for the layer. */
+  visible: boolean;
+  /** 0..1 applied to the whole composited layer. */
+  opacity: number;
+  fill: FillStyle;
+  stroke: StrokeStyle;
+  effects: EffectStyle;
+  symbols: SymbolStyle;
+}
+
+/* ------------------------------------------------------------------ */
+/* Project (preset) model                                              */
+/* ------------------------------------------------------------------ */
+
+export interface BackgroundStyle {
+  mode: 'color' | 'texture';
+  color: string;
+  textureId: TextureId;
+  scale: number;
+  rotation: number;
+  opacity: number;
+  /** 0..1 dark vignette at the page edges. */
+  vignette: number;
+  /** 0..1 monochrome grain over the whole render. */
+  grain: number;
+  seed: number;
+}
+
+export interface Project {
+  /** Schema version for preset import/export. */
+  version: 1;
+  name: string;
+  /** layerId -> style. Layers absent here fall back to `defaultLayerStyle()`. */
+  styles: Record<string, LayerStyle>;
+  background: BackgroundStyle;
+  /** Paint order, back to front. Layer ids not listed are painted last, in doc order. */
+  order: string[];
+  /** Global post effects applied to the composited page. */
+  post: PostStyle;
+}
+
+export interface PostStyle {
+  /** -1..1 */
+  exposure: number;
+  /** -1..1 */
+  contrast: number;
+  /** -1..1 */
+  saturation: number;
+  /** 0..1 blend towards a warm/cool grade. */
+  temperature: number;
+}
+
+/* ------------------------------------------------------------------ */
+/* Renderer contract (src/engine/*)                                    */
+/* ------------------------------------------------------------------ */
+
+/** The visible window into the page, in page pt. */
+export interface Viewport {
+  /** Page-pt coordinate at the top-left of the output. */
+  x: number;
+  y: number;
+  /** Size of the visible region in page pt. */
+  width: number;
+  height: number;
+}
+
+export interface RenderOptions {
+  /** Output resolution. 72 dpi == 1 px per page pt. */
+  dpi: number;
+  /** Region of the page to draw. Defaults to the whole page. */
+  viewport?: Viewport;
+  /**
+   * Draw into this canvas instead of allocating one. Sized by the renderer.
+   */
+  target?: HTMLCanvasElement | OffscreenCanvas;
+  /** Cap on a single canvas dimension; larger outputs are tiled. Default 8192. */
+  maxTile?: number;
+  /** Skip expensive effects for interactive panning. */
+  preview?: boolean;
+  /** Abort a long export. */
+  signal?: AbortSignal;
+  /** 0..1 progress reports during tiled export. */
+  onProgress?: (fraction: number) => void;
+}
+
+export interface RenderResult {
+  canvas: HTMLCanvasElement | OffscreenCanvas;
+  width: number;
+  height: number;
+  /** Page pt per output px. */
+  scale: number;
+  /** Milliseconds spent. */
+  ms: number;
+}
+
+/**
+ * The renderer contract. Implemented by src/engine/renderer.ts.
+ *
+ *   const r = await createRenderer(doc);
+ *   const { canvas } = await r.render(project, { dpi: 96 });
+ */
+export interface Renderer {
+  readonly doc: PlanDocument;
+  render(project: Project, options: RenderOptions): Promise<RenderResult>;
+  /** Render straight into an existing 2D/WebGL canvas (interactive preview). */
+  renderTo(
+    target: HTMLCanvasElement | OffscreenCanvas,
+    project: Project,
+    options: RenderOptions,
+  ): Promise<RenderResult>;
+  /** Free GPU/texture resources. */
+  dispose(): void;
+}
+
+/** Signature of `src/engine/renderer.ts#createRenderer`. */
+export type CreateRenderer = (
+  doc: PlanDocument,
+  opts?: { preferWebGL?: boolean },
+) => Promise<Renderer>;
+
+/**
+ * Convenience free-function form required by the brief:
+ * `render(doc, project, { dpi, viewport })`.
+ * Implemented in src/engine/renderer.ts on top of `createRenderer`.
+ */
+export type RenderFn = (
+  doc: PlanDocument,
+  project: Project,
+  options: RenderOptions,
+) => Promise<RenderResult>;
+
+/** PNG export helper (src/engine/export.ts). Tiles internally above `maxTile`. */
+export type ExportPng = (
+  doc: PlanDocument,
+  project: Project,
+  options: RenderOptions & { filename?: string },
+) => Promise<Blob>;
+
+/* ------------------------------------------------------------------ */
+/* Assets contract (src/assets/*)                                      */
+/* ------------------------------------------------------------------ */
+
+export interface TextureRequest {
+  kind: TextureId;
+  /** Deterministic seed. */
+  seed: number;
+  /** Tile edge length in px. Must be a power of two for GL tiling. */
+  size: number;
+  /** Optional base colour override, `#rrggbb`. */
+  color?: string;
+}
+
+/**
+ * Procedural, seamless, self-contained (no network) texture generator.
+ * `src/assets/textures.ts#generateTexture`.
+ */
+export type GenerateTexture = (req: TextureRequest) => Promise<ImageBitmap>;
+
+export interface SpriteRequest {
+  set: SpriteSetId;
+  /** Deterministic seed. */
+  seed: number;
+  /** Sprite edge length in px. */
+  size: number;
+  /** How many variants to produce. */
+  count: number;
+}
+
+export interface TreeSprite {
+  /** Canopy art, premultiplied-friendly RGBA with soft edges. */
+  canopy: ImageBitmap;
+  /** Separate soft shadow blob, drawn offset under the canopy. */
+  shadow: ImageBitmap;
+  /** Canopy radius in sprite px (art is drawn centred). */
+  radius: number;
+}
+
+/** `src/assets/sprites.ts#generateTreeSprites`. */
+export type GenerateTreeSprites = (req: SpriteRequest) => Promise<TreeSprite[]>;
+
+/* ------------------------------------------------------------------ */
+/* UI contract (src/ui/*)                                              */
+/* ------------------------------------------------------------------ */
+
+export interface PanelCallbacks {
+  onProjectChange(project: Project): void;
+  onExport(dpi: number): void;
+  onPresetImport(project: Project): void;
+}
+
+export interface Panel {
+  mount(root: HTMLElement): void;
+  setDocument(doc: PlanDocument): void;
+  setProject(project: Project): void;
+  destroy(): void;
+}
+
+/** `src/ui/panel.ts#createPanel`. */
+export type CreatePanel = (cb: PanelCallbacks) => Panel;

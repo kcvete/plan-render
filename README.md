@@ -1,0 +1,35 @@
+# Plan Render
+
+A browser tool that loads a CAD site-plan PDF with optional-content layers
+(OCGs), lists those layers, and lets you restyle each one — flat colour or
+seamless procedural texture, stroke treatment, edge feather / inner shadow /
+drop shadow / grain, and "symbol replace" that swaps filled circles for
+randomised top-down tree sprites. Plus a global background, pan/zoom preview,
+JSON presets, and PNG export up to ~200 dpi of a 3370×2384 pt page.
+
+```bash
+npm install
+npx playwright install chromium
+npm run dev
+```
+
+| command | what it does |
+| --- | --- |
+| `npm run dev` | dev server (copies pdf.js font/cmap data first) |
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm run build` | typecheck + production build |
+| `npm run dump-layers` | per-layer item counts and colours for `samples/tloris.pdf` |
+| `npm run screenshot` | boots vite + chromium, writes `out/demo.png` |
+
+**[`CONTRACTS.md`](CONTRACTS.md)** is the module map: who owns what, the exact
+interfaces (normative copy in `src/types.ts`), and the verified facts about the
+sample plan.
+
+## Status
+
+`src/core/*` is done and verified — PDF extraction is byte-exact against an
+independent tokenizer run over the raw content stream (47,807 paths, 144 text
+runs, 6 images, 631 optional-content blocks, all 11 layers attributed).
+`src/engine`, `src/ui` and `src/assets` are being built in parallel;
+`src/main.ts` is a wiring stub that currently paints the raw vector art via
+`src/devPreview.ts`.

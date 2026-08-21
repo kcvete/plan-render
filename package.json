@@ -1,0 +1,32 @@
+{
+  "name": "plan-render",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "predev": "tsx scripts/copy-pdfjs-assets.ts",
+    "dev": "vite",
+    "prebuild": "tsx scripts/copy-pdfjs-assets.ts",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "dump-layers": "tsx scripts/dump-layers.ts",
+    "screenshot": "tsx scripts/screenshot.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "playwright": "^1.62.1",
+    "tsx": "^4.23.12",
+    "typescript": "^5.9.2",
+    "vite": "^6.2.0"
+  },
+  "dependencies": {
+    "pdfjs-dist": "^5.4.149"
+  },
+  "imports": {
+    "#pdfjs": {
+      "node": "pdfjs-dist/legacy/build/pdf.mjs",
+      "default": "pdfjs-dist"
+    }
+  }
+}
