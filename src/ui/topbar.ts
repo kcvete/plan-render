@@ -1,0 +1,202 @@
+/**
+ * Top bar — document, preset, import/export.
+ *
+ * Owns the file input (and the whole-window drag-and-drop target), the preset
+ * dropdown, preset JSON import/export, and the PNG export button with its DPI
+ * select. Everything that costs real work is handed back to the panel's owner
+ * through callbacks; the only thing done in here is `serializeProject` →
+ * download, which is pure and cheap.
+ */
+
+import { parseProject, serializeProject } from '../core/project';
+import type { Project } from '../types';
+import { downloadBlob, el, icon, on } from './dom';
+import { presetOptions } from './presets';
+import type { ExportDpi, Store } from './store';
+
+export interface TopBarCallbacks {
+  onOpenFile(file: File): void;
+  onPreset(presetId: string): void;
+  onImport(project: Project): void;
+  onExportPng(dpi: ExportDpi): void;
+}
+
+export interface TopBar {
+  el: HTMLElement;
+  destroy(): void;
+}
+
+const DPI_OPTIONS: readonly ExportDpi[] = [72, 150, 200];
+
+export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
+  const disposers: (() => void)[] = [];
+
+  /* --- open ---------------------------------------------------------- */
+  const fileInput = el('input', {
+    class: 'pr-file',
+    attrs: { type: 'file', accept: 'application/pdf,.pdf' },
+  });
+  fileInput.hidden = true;
+  disposers.push(
+    on(fileInput, 'change', () => {
+      const file = fileInput.files?.[0];
+      if (file) cb.onOpenFile(file);
+      fileInput.value = '';
+    }),
+  );
+  const openBtn = el(
+    'button',
+    { class: 'pr-btn pr-btn-primary', attrs: { type: 'button' } },
+    icon('folder'),
+    el('span', { text: 'Open PDF' }),
+  );
+  disposers.push(on(openBtn, 'click', () => fileInput.click()));
+
+  /* --- preset -------------------------------------------------------- */
+  const presetSelect = el('select', { class: 'pr-select', attrs: { title: 'Preset' } });
+  for (const [id, label] of presetOptions) {
+    presetSelect.appendChild(el('option', { text: label, attrs: { value: id } }));
+  }
+  presetSelect.value = store.get().presetId;
+  disposers.push(on(presetSelect, 'change', () => cb.onPreset(presetSelect.value)));
+
+  /* --- preset JSON ---------------------------------------------------- */
+  const importInput = el('input', {
+    class: 'pr-file',
+    attrs: { type: 'file', accept: 'application/json,.json' },
+  });
+  importInput.hidden = true;
+  disposers.push(
+    on(importInput, 'change', () => {
+      const file = importInput.files?.[0];
+      importInput.value = '';
+      if (!file) return;
+      void file
+        .text()
+        .then((text) => {
+          cb.onImport(parseProject(text));
+          store.setStatus(`Imported ${file.name}`);
+        })
+        .catch((err: unknown) => store.setStatus(`Import failed: ${String(err)}`));
+    }),
+  );
+  const importBtn = iconButton('upload', 'Import preset JSON', () => importInput.click());
+  const exportJsonBtn = iconButton('download', 'Export preset JSON', () => {
+    const project = store.project;
+    if (!project) return;
+    const name = `${(project.name || 'preset').toLowerCase().replace(/\s+/g, '-')}.json`;
+    downloadBlob(new Blob([serializeProject(project)], { type: 'application/json' }), name);
+    store.setStatus(`Saved ${name}`);
+  });
+
+  /* --- PNG export ----------------------------------------------------- */
+  const dpiSelect = el('select', { class: 'pr-select', attrs: { title: 'Export resolution' } });
+  for (const dpi of DPI_OPTIONS) {
+    dpiSelect.appendChild(el('option', { text: `${dpi} dpi`, attrs: { value: dpi } }));
+  }
+  dpiSelect.value = String(store.get().dpi);
+  const sizeHint = el('span', { class: 'pr-size-hint' });
+  disposers.push(
+    on(dpiSelect, 'change', () => {
+      store.setDpi(Number(dpiSelect.value) as ExportDpi);
+      updateSizeHint();
+    }),
+  );
+  const exportBtn = el(
+    'button',
+    { class: 'pr-btn pr-btn-accent', attrs: { type: 'button' } },
+    icon('image'),
+    el('span', { text: 'Export PNG' }),
+  );
+  disposers.push(
+    on(exportBtn, 'click', () => cb.onExportPng(Number(dpiSelect.value) as ExportDpi)),
+  );
+
+  function updateSizeHint(): void {
+    const doc = store.doc;
+    if (!doc) {
+      sizeHint.textContent = '';
+      return;
+    }
+    const s = Number(dpiSelect.value) / 72;
+    sizeHint.textContent = `${Math.round(doc.pageSize.width * s).toLocaleString()} × ${Math.round(
+      doc.pageSize.height * s,
+    ).toLocaleString()} px`;
+  }
+
+  /* --- status --------------------------------------------------------- */
+  const docLabel = el('span', { class: 'pr-doc-label', text: 'no document' });
+  const status = el('span', { class: 'pr-status' });
+  const progress = el('div', { class: 'pr-progress' }, el('i'));
+  progress.hidden = true;
+
+  const root = el(
+    'header',
+    { class: 'pr-topbar' },
+    el(
+      'div',
+      { class: 'pr-brand' },
+      el('span', { class: 'pr-logo', text: '◳' }),
+      el('span', { class: 'pr-title', text: 'Plan Render' }),
+    ),
+    el('div', { class: 'pr-topbar-group' }, openBtn, docLabel),
+    status,
+    el('div', { class: 'pr-spacer' }),
+    el(
+      'div',
+      { class: 'pr-topbar-group' },
+      el('label', { class: 'pr-inline-label', text: 'Preset' }),
+      presetSelect,
+      importBtn,
+      exportJsonBtn,
+    ),
+    el(
+      'div',
+      { class: 'pr-topbar-group' },
+      dpiSelect,
+      exportBtn,
+      sizeHint,
+    ),
+    progress,
+    fileInput,
+    importInput,
+  );
+
+  disposers.push(
+    store.subscribe((state, event) => {
+      if (event === 'document') {
+        const doc = state.doc;
+        docLabel.textContent = doc
+          ? `${doc.pageSize.width.toFixed(0)} × ${doc.pageSize.height.toFixed(0)} pt · ${doc.layers.length} layers · ${doc.items.length.toLocaleString()} items`
+          : 'no document';
+        updateSizeHint();
+      } else if (event === 'ui') {
+        presetSelect.value = state.presetId;
+        dpiSelect.value = String(state.dpi);
+        updateSizeHint();
+      } else if (event === 'status') {
+        status.textContent = state.status;
+        progress.hidden = !state.busy;
+        const bar = progress.firstElementChild as HTMLElement | null;
+        if (bar) {
+          const indeterminate = state.progress < 0;
+          progress.classList.toggle('is-indeterminate', indeterminate);
+          bar.style.width = indeterminate ? '100%' : `${Math.round(state.progress * 100)}%`;
+        }
+      }
+    }),
+  );
+
+  return {
+    el: root,
+    destroy() {
+      for (const d of disposers) d();
+    },
+  };
+}
+
+function iconButton(name: string, title: string, fn: () => void): HTMLButtonElement {
+  const b = el('button', { class: 'pr-btn pr-btn-icon', attrs: { type: 'button', title } }, icon(name));
+  on(b, 'click', fn);
+  return b;
+}

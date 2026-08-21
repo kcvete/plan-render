@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "dump-layers": "tsx scripts/dump-layers.ts",
-    "screenshot": "tsx scripts/screenshot.ts"
+    "screenshot": "tsx scripts/screenshot.ts",
+    "ui-preview": "tsx scripts/ui-preview.ts"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
