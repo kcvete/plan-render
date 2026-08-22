@@ -319,6 +319,94 @@ export interface SymbolStyle {
   colorFilter: string[] | null;
 }
 
+/**
+ * Recursive partial. `undefined` means "leave this alone"; arrays replace
+ * wholesale. This is the shape of a sparse preset patch (`Preset.layers`) and
+ * of a sub-rule's style override ({@link LayerRule.style}).
+ */
+export type DeepPartial<T> = T extends (infer U)[]
+  ? U[]
+  : T extends object
+    ? { [K in keyof T]?: DeepPartial<T[K]> }
+    : T;
+
+/**
+ * Which stroke-only paths a styled fill is allowed to fill.
+ *
+ * * `'source'` (default) — only what the PDF itself filled, plus stroke-only
+ *   paths that already enclose an area (an explicit `h`, or a last point that
+ *   lands back on the first). This is what keeps 43k open hatch segments from
+ *   being filled with garbage.
+ * * `'closed'` — also fill stroke-only paths whose subpath endpoints are within
+ *   {@link CLOSE_TOLERANCE_PT} of each other. CAD polygons are routinely written
+ *   out with a sliver of a gap.
+ * * `'all'` — fill every stroke-only path, auto-closing open polylines (canvas
+ *   `fill()` closes each subpath implicitly). Turns an open road-buffer
+ *   centreline into a filled corridor.
+ */
+export type FillOverride = 'source' | 'closed' | 'all';
+
+/** Endpoint gap, in page pt, that {@link FillOverride} `'closed'` treats as closed. */
+export const CLOSE_TOLERANCE_PT = 2;
+
+/**
+ * Default {@link RuleMatch.tolerance}: 0..1 as a fraction of the RGB cube's
+ * diagonal, so 0.08 is "visibly the same colour" without merging the sample's
+ * two greens (`#6da33e` / `#436426`, distance 0.18).
+ */
+export const DEFAULT_RULE_TOLERANCE = 0.08;
+
+/**
+ * Which items of a layer a {@link LayerRule} claims.
+ *
+ * Every field that is set narrows the match further (they AND together). An
+ * empty match claims every item on the layer.
+ */
+export interface RuleMatch {
+  /**
+   * Restrict by what the item paints: `'fill'` = the PDF fills it
+   * (`kind` `'fill'` / `'fillstroke'`), `'stroke'` = the PDF strokes it
+   * (`'stroke'` / `'fillstroke'`), `'any'` (default) = no constraint.
+   */
+  kind?: 'fill' | 'stroke' | 'any';
+  /** `#rrggbb` list; matches when the item's own fill colour is near one of them. */
+  fillColor?: string[];
+  /** `#rrggbb` list; matches when the item's own stroke colour is near one of them. */
+  strokeColor?: string[];
+  /**
+   * How far a colour may be from a listed one and still match: 0..1, where 1 is
+   * the diagonal of the RGB cube. Default {@link DEFAULT_RULE_TOLERANCE}.
+   */
+  tolerance?: number;
+  /**
+   * Size window in page pt. The measured radius is `circle.r` for circle-like
+   * items and half the longest bbox side otherwise.
+   */
+  minRadius?: number;
+  maxRadius?: number;
+}
+
+/**
+ * An ordered colour/size sub-rule inside a layer.
+ *
+ * Items matching a rule are painted in their **own pass**, with `style` deep-
+ * merged over the layer style — which is what lets one CAD layer carry several
+ * materials (the sample's `skica hatchi` holds pink hatch strokes, green area
+ * fills and tree discs all at once). The first matching rule wins; items that
+ * match nothing are painted by the base layer style.
+ *
+ * `style.rules` is ignored — rules do not nest.
+ */
+export interface LayerRule {
+  /** Stable id, unique within the layer. Used as a cache key by the renderer. */
+  id: string;
+  /** Human label shown on the rule card. */
+  name: string;
+  match: RuleMatch;
+  /** Deep-merged over the layer style for this rule's pass. */
+  style: DeepPartial<LayerStyle>;
+}
+
 export interface LayerStyle {
   /** Master switch for the layer. */
   visible: boolean;
@@ -328,6 +416,16 @@ export interface LayerStyle {
   stroke: StrokeStyle;
   effects: EffectStyle;
   symbols: SymbolStyle;
+  /**
+   * Additive: which stroke-only paths the styled fill may fill.
+   * Unset reads as `'source'` (see {@link FillOverride}).
+   */
+  fillOverride?: FillOverride;
+  /**
+   * Additive: ordered colour/size sub-rules, each painted in its own pass.
+   * See {@link LayerRule}. Unset / empty = the layer paints in one pass.
+   */
+  rules?: LayerRule[];
 }
 
 /* ------------------------------------------------------------------ */

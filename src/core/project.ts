@@ -7,17 +7,26 @@
  */
 
 import {
+  CLOSE_TOLERANCE_PT,
+  DEFAULT_RULE_TOLERANCE,
   type BackgroundStyle,
+  type DeepPartial,
   type EffectStyle,
+  type FillOverride,
   type FillStyle,
+  type LayerRule,
   type LayerStyle,
   type PlanDocument,
+  type PlanItem,
   type PostStyle,
   type Project,
+  type RuleMatch,
   type ShadowStyle,
   type StrokeStyle,
   type SymbolStyle,
 } from '../types';
+
+export type { DeepPartial };
 
 export function defaultShadow(): ShadowStyle {
   return { enabled: false, blur: 6, offsetX: 3, offsetY: 4, color: '#000000', opacity: 0.35 };
@@ -82,6 +91,8 @@ export function defaultLayerStyle(): LayerStyle {
     stroke: defaultStroke(),
     effects: defaultEffects(),
     symbols: defaultSymbols(),
+    fillOverride: 'source',
+    rules: [],
   };
 }
 
@@ -132,12 +143,6 @@ export function layerNameMap(doc: PlanDocument): Record<string, string> {
 /* ------------------------------------------------------------------ */
 /* Sparse presets                                                      */
 /* ------------------------------------------------------------------ */
-
-type DeepPartial<T> = T extends (infer U)[]
-  ? U[]
-  : T extends object
-    ? { [K in keyof T]?: DeepPartial<T[K]> }
-    : T;
 
 /**
  * A preset does not name layers by id (ids differ per PDF) — it names them by
@@ -202,6 +207,299 @@ export function resolveStrokeMode(stroke: StrokeStyle): 'source' | 'color' {
   return stroke.color.toLowerCase() === DEFAULT_STROKE_COLOR ? 'source' : 'color';
 }
 
+/* ------------------------------------------------------------------ */
+/* Colour sub-rules                                                    */
+/* ------------------------------------------------------------------ */
+
+/** `style.fillOverride`, with the documented default. */
+export function resolveFillOverride(style: LayerStyle): FillOverride {
+  return style.fillOverride ?? 'source';
+}
+
+/** A layer's sub-rules, always as an array (never `undefined`). */
+export function layerRules(style: LayerStyle): readonly LayerRule[] {
+  return style.rules ?? EMPTY_RULES;
+}
+
+const EMPTY_RULES: readonly LayerRule[] = [];
+
+/** `#rrggbb` (or `#rgb`) -> `[r, g, b]` in 0..1, or `null` when unparseable. */
+function rgb01(hex: string): [number, number, number] | null {
+  const v = hex.trim();
+  const short = /^#?([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(v);
+  const long = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(v);
+  if (short) {
+    return [
+      parseInt(short[1] + short[1], 16) / 255,
+      parseInt(short[2] + short[2], 16) / 255,
+      parseInt(short[3] + short[3], 16) / 255,
+    ];
+  }
+  if (!long) return null;
+  return [
+    parseInt(long[1], 16) / 255,
+    parseInt(long[2], 16) / 255,
+    parseInt(long[3], 16) / 255,
+  ];
+}
+
+const RGB_DIAGONAL = Math.sqrt(3);
+
+/**
+ * Distance between two `#rrggbb` colours, 0..1.
+ *
+ * Plain Euclidean distance in the unit RGB cube, normalised by the cube's
+ * diagonal so the scale is the same whichever pair you compare. Good enough for
+ * "is this the same CAD pen?", which is all {@link RuleMatch} asks. Returns 1
+ * (never matches) when either colour is missing or malformed.
+ */
+export function colorDistance(a: string | null | undefined, b: string | null | undefined): number {
+  if (!a || !b) return 1;
+  const x = rgb01(a);
+  const y = rgb01(b);
+  if (!x || !y) return 1;
+  const dr = x[0] - y[0];
+  const dg = x[1] - y[1];
+  const db = x[2] - y[2];
+  return Math.sqrt(dr * dr + dg * dg + db * db) / RGB_DIAGONAL;
+}
+
+function nearAny(color: string | null, list: readonly string[], tolerance: number): boolean {
+  if (!color) return false;
+  for (const candidate of list) {
+    if (colorDistance(color, candidate) <= tolerance) return true;
+  }
+  return false;
+}
+
+/**
+ * The size a {@link RuleMatch} radius window is compared against: the detected
+ * circle radius for circle-like items, half the longest bbox side otherwise (so
+ * a size window is still meaningful for hatch segments and polygons).
+ */
+export function itemRadius(item: PlanItem): number {
+  if (item.circle) return item.circle.r;
+  return Math.max(item.bbox.w, item.bbox.h) / 2;
+}
+
+/** Does `item` satisfy every constraint `match` sets? */
+export function matchesRule(item: PlanItem, match: RuleMatch): boolean {
+  const kind = match.kind ?? 'any';
+  if (kind === 'fill' && item.kind !== 'fill' && item.kind !== 'fillstroke') return false;
+  if (kind === 'stroke' && item.kind !== 'stroke' && item.kind !== 'fillstroke') return false;
+
+  const tolerance = match.tolerance ?? DEFAULT_RULE_TOLERANCE;
+  if (match.fillColor && match.fillColor.length > 0) {
+    if (!nearAny(item.fillColor, match.fillColor, tolerance)) return false;
+  }
+  if (match.strokeColor && match.strokeColor.length > 0) {
+    if (!nearAny(item.strokeColor, match.strokeColor, tolerance)) return false;
+  }
+  if (match.minRadius !== undefined || match.maxRadius !== undefined) {
+    const r = itemRadius(item);
+    if (match.minRadius !== undefined && r < match.minRadius) return false;
+    if (match.maxRadius !== undefined && r > match.maxRadius) return false;
+  }
+  return true;
+}
+
+/** The first rule that claims `item`, or `null` when the base style paints it. */
+export function firstMatchingRule(
+  item: PlanItem,
+  rules: readonly LayerRule[],
+): LayerRule | null {
+  for (const rule of rules) {
+    if (matchesRule(item, rule.match)) return rule;
+  }
+  return null;
+}
+
+/**
+ * The concrete style one rule's pass paints with: the layer style with the
+ * rule's patch merged over it.
+ *
+ * `rules` is dropped from the result — rules do not nest, and leaving the
+ * parent's list in place would make the renderer split the pass again.
+ */
+export function ruleLayerStyle(base: LayerStyle, rule: LayerRule): LayerStyle {
+  const merged = mergeStyle(base, rule.style);
+  return { ...merged, rules: [] };
+}
+
+let ruleSeq = 0;
+
+/** A fresh rule id. Unique per session; ids only have to be unique per layer. */
+export function newRuleId(): string {
+  ruleSeq += 1;
+  return `r${Date.now().toString(36)}${ruleSeq.toString(36)}`;
+}
+
+/** A rule matching one `#rrggbb` on one channel — what "+ Rule from colour" makes. */
+export function ruleFromColor(color: string, channel: 'fill' | 'stroke'): LayerRule {
+  return {
+    id: newRuleId(),
+    name: `${channel === 'fill' ? 'Fill' : 'Stroke'} ${color}`,
+    match:
+      channel === 'fill'
+        ? { kind: 'fill', fillColor: [color] }
+        : { kind: 'stroke', strokeColor: [color] },
+    style: {},
+  };
+}
+
+/** Replace a rule's style patch, returning a new rule (rules are immutable). */
+export function patchRuleStyle(rule: LayerRule, patch: DeepPartial<LayerStyle>): LayerRule {
+  return {
+    ...rule,
+    style: mergeStyle(rule.style as LayerStyle, patch as DeepPartial<LayerStyle>),
+  };
+}
+
+/**
+ * Validate + deep-copy a rules array coming from a preset or a JSON file.
+ *
+ * Presets are module-level constants and imported JSON is untrusted, so this is
+ * where both become plain owned data: ids are filled in when missing, matches
+ * are reduced to the fields {@link RuleMatch} declares, and the style patch is
+ * structurally cloned so editing one project can never write through into a
+ * preset object.
+ */
+export function normalizeRules(raw: unknown): LayerRule[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LayerRule[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue;
+    let id = typeof entry.id === 'string' && entry.id ? entry.id : newRuleId();
+    while (seen.has(id)) id = newRuleId();
+    seen.add(id);
+    out.push({
+      id,
+      name: typeof entry.name === 'string' && entry.name ? entry.name : `Rule ${out.length + 1}`,
+      match: normalizeMatch(entry.match),
+      style: isPlainObject(entry.style)
+        ? (clone(entry.style) as DeepPartial<LayerStyle>)
+        : {},
+    });
+  }
+  return out;
+}
+
+function normalizeMatch(raw: unknown): RuleMatch {
+  if (!isPlainObject(raw)) return {};
+  const match: RuleMatch = {};
+  if (raw.kind === 'fill' || raw.kind === 'stroke' || raw.kind === 'any') match.kind = raw.kind;
+  const fill = hexList(raw.fillColor);
+  if (fill) match.fillColor = fill;
+  const stroke = hexList(raw.strokeColor);
+  if (stroke) match.strokeColor = stroke;
+  if (typeof raw.tolerance === 'number' && Number.isFinite(raw.tolerance)) {
+    match.tolerance = Math.max(0, Math.min(1, raw.tolerance));
+  }
+  if (typeof raw.minRadius === 'number' && Number.isFinite(raw.minRadius)) {
+    match.minRadius = raw.minRadius;
+  }
+  if (typeof raw.maxRadius === 'number' && Number.isFinite(raw.maxRadius)) {
+    match.maxRadius = raw.maxRadius;
+  }
+  return match;
+}
+
+function hexList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw.filter((v): v is string => typeof v === 'string' && rgb01(v) !== null);
+  return out.length ? out : undefined;
+}
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** Coerce an unknown `fillOverride` to a legal value. */
+export function normalizeFillOverride(raw: unknown): FillOverride {
+  return raw === 'closed' || raw === 'all' ? raw : 'source';
+}
+
+/* ------------------------------------------------------------------ */
+/* Path closure — shared by the renderer and the inspector             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Does this path enclose an area, allowing `tolerancePt` of endpoint gap?
+ *
+ * An explicit `Close` counts, and so does a subpath whose last point lands back
+ * on its first — CAD polygons are routinely written out without `h`, sometimes
+ * with a sliver of a gap (which is what {@link FillOverride} `'closed'` widens
+ * the tolerance for).
+ *
+ * Lives here rather than in the engine because the inspector needs the *same*
+ * answer to decide whether a layer has anything fillable at all; two
+ * implementations would disagree and the "no fillable shapes" hint would lie.
+ */
+export function pathEnclosesArea(data: Float32Array, tolerancePt = 1e-3): boolean {
+  let i = 0;
+  let sx = 0;
+  let sy = 0;
+  let cx = 0;
+  let cy = 0;
+  let started = false;
+  let points = 0;
+  const n = data.length;
+  while (i < n) {
+    const cmd = data[i++];
+    switch (cmd) {
+      case 0: // MoveTo
+        if (started && points > 2 && near(cx, cy, sx, sy, tolerancePt)) return true;
+        sx = cx = data[i++];
+        sy = cy = data[i++];
+        started = true;
+        points = 1;
+        break;
+      case 1: // LineTo
+        cx = data[i++];
+        cy = data[i++];
+        points++;
+        break;
+      case 2: // CurveTo
+        i += 4;
+        cx = data[i++];
+        cy = data[i++];
+        points++;
+        break;
+      case 3: // QuadTo
+        i += 2;
+        cx = data[i++];
+        cy = data[i++];
+        points++;
+        break;
+      case 4: // Close
+        return true;
+      default:
+        return false;
+    }
+  }
+  return started && points > 2 && near(cx, cy, sx, sy, tolerancePt);
+}
+
+function near(ax: number, ay: number, bx: number, by: number, tolerance: number): boolean {
+  return Math.abs(ax - bx) <= tolerance && Math.abs(ay - by) <= tolerance;
+}
+
+/**
+ * Would this item receive a styled fill under `override`?
+ *
+ * The same decision {@link FillOverride} documents, used by the engine to paint
+ * and by the inspector to tell the user whether the Fill section can do
+ * anything on this layer.
+ */
+export function itemAcceptsFill(item: PlanItem, override: FillOverride): boolean {
+  if (item.kind === 'fill' || item.kind === 'fillstroke') return true;
+  if (item.kind !== 'stroke') return false;
+  if (override === 'all') return true;
+  if (item.path.length === 0) return false;
+  return pathEnclosesArea(item.path, override === 'closed' ? CLOSE_TOLERANCE_PT : 1e-3);
+}
+
 /** Turn a name-keyed {@link Preset} into a concrete id-keyed {@link Project}. */
 export function applyPreset(doc: PlanDocument, preset: Preset): Project {
   const project = createProject(doc, preset.name);
@@ -214,7 +512,10 @@ export function applyPreset(doc: PlanDocument, preset: Preset): Project {
     if (wildcard) style = mergeStyle(style, wildcard);
     const patch = byName.get(key(layer.name));
     if (patch) style = mergeStyle(style, patch);
-    project.styles[layer.id] = style;
+    // A preset is a module-level constant: `mergeStyle` replaces arrays by
+    // reference, so without this the project would share the preset's rule
+    // objects and editing one would mutate the other.
+    project.styles[layer.id] = { ...style, rules: normalizeRules(style.rules) };
   }
 
   project.background = mergeStyle(project.background, preset.background);
@@ -269,7 +570,14 @@ export function parseProject(json: string): Project {
 
   const styles: Record<string, LayerStyle> = {};
   for (const [id, style] of Object.entries(p.styles ?? {})) {
-    styles[id] = mergeStyle(defaultLayerStyle(), style as DeepPartial<LayerStyle>);
+    const merged = mergeStyle(defaultLayerStyle(), style as DeepPartial<LayerStyle>);
+    // Sub-rules and the fill override come from an untrusted file: reduce both
+    // to the shapes the renderer is allowed to see.
+    styles[id] = {
+      ...merged,
+      fillOverride: normalizeFillOverride(merged.fillOverride),
+      rules: normalizeRules(merged.rules),
+    };
   }
   const layerNames: Record<string, string> = {};
   for (const [id, name] of Object.entries(p.layerNames ?? {})) {

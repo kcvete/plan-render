@@ -15,8 +15,8 @@
  */
 
 import { replayPath } from '../core/path';
-import { resolveStrokeMode } from '../core/project';
-import type { LayerStyle, PlanItem } from '../types';
+import { pathEnclosesArea, resolveFillOverride, resolveStrokeMode } from '../core/project';
+import { CLOSE_TOLERANCE_PT, type FillOverride, type LayerStyle, type PlanItem } from '../types';
 import type { Ctx2D } from './canvas';
 import { rgba } from './color';
 import { blendToComposite } from './composite';
@@ -49,6 +49,12 @@ export interface LayerPaintOptions {
   fillPattern?: CanvasPattern | null;
   /** Per-item "does this path enclose an area" flags, keyed by item index. */
   closedFlags?: Uint8Array;
+  /**
+   * The same flags computed with the {@link CLOSE_TOLERANCE_PT} gap tolerance —
+   * consulted instead of `closedFlags` when the style sets
+   * `fillOverride: 'closed'`. Falls back to `closedFlags` when absent.
+   */
+  looseClosedFlags?: Uint8Array;
   /** Draw `text` items with the resolved fill colour. Default true. */
   drawText?: boolean;
 }
@@ -71,10 +77,13 @@ export interface LayerPaintStats {
  * an area, or the 43k open hatch segments on `skica hatchi` would each be
  * filled with garbage.
  */
-function wantsStyledFill(item: PlanItem, closed: boolean): boolean {
+function wantsStyledFill(item: PlanItem, closed: boolean, override: FillOverride): boolean {
   if (item.kind === 'fill' || item.kind === 'fillstroke') return true;
-  if (item.kind === 'stroke') return closed;
-  return false;
+  if (item.kind !== 'stroke') return false;
+  // `'all'` auto-closes: `ctx.fill()` implicitly closes every open subpath, so
+  // an open road-buffer polyline fills as the corridor it outlines.
+  if (override === 'all') return true;
+  return closed;
 }
 
 /** Resolve `stroke.mode`, inferring it from the colour when unset. */
@@ -110,13 +119,21 @@ export function paintLayerItems(
 export function buildLayerBatches(
   items: readonly PlanItem[],
   style: LayerStyle,
-  options: Pick<LayerPaintOptions, 'scale' | 'skip' | 'closedFlags' | 'drawText'> & {
+  options: Pick<
+    LayerPaintOptions,
+    'scale' | 'skip' | 'closedFlags' | 'looseClosedFlags' | 'drawText'
+  > & {
     fillPattern?: CanvasPattern | null;
     /** Build for a texture fill without having the pattern yet (cached builds). */
     usePattern?: boolean;
   },
 ): LayerBatches {
-  const { scale, skip, fillPattern, closedFlags } = options;
+  const { scale, skip, fillPattern } = options;
+  const fillOverride = resolveFillOverride(style);
+  const closedFlags =
+    fillOverride === 'closed'
+      ? (options.looseClosedFlags ?? options.closedFlags)
+      : options.closedFlags;
   const hairline = 1 / scale;
   const fillComposite = blendToComposite(style.fill.blend);
   const strokeComposite = blendToComposite(style.stroke.blend);
@@ -150,7 +167,7 @@ export function buildLayerBatches(
     let fillColor: string | null = null;
     let fillAlpha = 0;
     if (styledFill) {
-      if (wantsStyledFill(item, closed)) {
+      if (wantsStyledFill(item, closed, fillOverride)) {
         fillColor = usePattern ? null : style.fill.color;
         fillAlpha = style.fill.opacity;
       }
@@ -317,7 +334,10 @@ function paintText(ctx: Ctx2D, items: readonly PlanItem[], style: LayerStyle, sc
  * so does a subpath whose last point lands back on its first — CAD polygons are
  * often written out without `h`.
  */
-export function computeClosedFlags(items: readonly PlanItem[]): Uint8Array {
+export function computeClosedFlags(
+  items: readonly PlanItem[],
+  tolerancePt = 1e-3,
+): Uint8Array {
   let max = 0;
   for (const item of items) if (item.index > max) max = item.index;
   const flags = new Uint8Array(max + 1);
@@ -327,56 +347,12 @@ export function computeClosedFlags(items: readonly PlanItem[]): Uint8Array {
       continue;
     }
     if (item.path.length === 0) continue;
-    flags[item.index] = pathEnclosesArea(item.path) ? 1 : 0;
+    flags[item.index] = pathEnclosesArea(item.path, tolerancePt) ? 1 : 0;
   }
   return flags;
 }
 
-function pathEnclosesArea(data: Float32Array): boolean {
-  let i = 0;
-  let sx = 0;
-  let sy = 0;
-  let cx = 0;
-  let cy = 0;
-  let started = false;
-  let points = 0;
-  const n = data.length;
-  while (i < n) {
-    const cmd = data[i++];
-    switch (cmd) {
-      case 0: // MoveTo
-        if (started && points > 2 && near(cx, cy, sx, sy)) return true;
-        sx = cx = data[i++];
-        sy = cy = data[i++];
-        started = true;
-        points = 1;
-        break;
-      case 1: // LineTo
-        cx = data[i++];
-        cy = data[i++];
-        points++;
-        break;
-      case 2: // CurveTo
-        i += 4;
-        cx = data[i++];
-        cy = data[i++];
-        points++;
-        break;
-      case 3: // QuadTo
-        i += 2;
-        cx = data[i++];
-        cy = data[i++];
-        points++;
-        break;
-      case 4: // Close
-        return true;
-      default:
-        return false;
-    }
-  }
-  return started && points > 2 && near(cx, cy, sx, sy);
-}
-
-function near(ax: number, ay: number, bx: number, by: number): boolean {
-  return Math.abs(ax - bx) < 1e-3 && Math.abs(ay - by) < 1e-3;
+/** The loose pass `fillOverride: 'closed'` consults — a {@link CLOSE_TOLERANCE_PT} gap counts. */
+export function computeLooseClosedFlags(items: readonly PlanItem[]): Uint8Array {
+  return computeClosedFlags(items, CLOSE_TOLERANCE_PT);
 }

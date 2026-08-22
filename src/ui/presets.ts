@@ -77,10 +77,15 @@ export const moody: Preset = {
       stroke: { enabled: true, color: '#8d9a78', width: 0.8, opacity: 0.5, useSourceWidth: false },
     },
 
-    // The heavy hatch layer: kill the 43.6k pink strokes, keep the area fills as
-    // a second, slightly different pass of ground so the meadow reads as mottled.
+    // The heavy hatch layer, taken apart by colour.
+    //
+    // One CAD layer, four materials (CONTRACTS §8): 43,642 pink hatch strokes,
+    // the pale-green area fills, the two darker greens that are the *filled*
+    // tree discs, and — in plans that put them here — blue water. Each gets its
+    // own pass so textures and effects apply per material instead of per layer.
+    // The base pass is left holding only the six images.
     'skica hatchi': {
-      opacity: 0.85,
+      opacity: 1,
       fill: {
         mode: 'texture',
         textureId: 'meadow',
@@ -91,8 +96,99 @@ export const moody: Preset = {
         opacity: 0.9,
         blend: 'multiply',
       },
-      effects: { feather: 2.6, grain: 0.05, grainScale: 1.4 },
+      effects: { feather: 0, grain: 0 },
       stroke: { enabled: false },
+      rules: [
+        {
+          id: 'sh-water',
+          name: 'Blue water fills',
+          // Nothing in `samples/tloris.pdf` matches (its water sits on
+          // `vodotoki`), but CAD operators routinely drop ponds into the hatch
+          // layer — this is what stops them rendering as green.
+          match: { kind: 'fill', fillColor: ['#0001ff', '#2776bb'], tolerance: 0.18 },
+          style: {
+            fill: {
+              mode: 'texture',
+              textureId: 'water',
+              color: '#8399a9',
+              tint: 0.9,
+              scale: 0.15,
+              opacity: 1,
+              blend: 'normal',
+            },
+            effects: {
+              feather: 0.4,
+              innerShadow: {
+                enabled: true,
+                blur: 6,
+                offsetX: 0,
+                offsetY: 2,
+                color: '#33424e',
+                opacity: 0.35,
+              },
+            },
+          },
+        },
+        {
+          id: 'sh-meadow',
+          name: 'Pale green areas',
+          match: { kind: 'fill', fillColor: ['#afd9aa'] },
+          style: {
+            fill: {
+              mode: 'texture',
+              textureId: 'meadow',
+              color: '#b8c4a0',
+              tint: 0.5,
+              scale: 1.3,
+              rotation: 24,
+              opacity: 0.95,
+              blend: 'multiply',
+            },
+            effects: { feather: 2.2, grain: 0.05, grainScale: 1.4 },
+          },
+        },
+        {
+          id: 'sh-sage',
+          name: 'Green areas & tree discs',
+          // The two greens are 0.18 apart, well outside the default tolerance,
+          // so listing both is deliberate: they get one shared material.
+          match: { kind: 'fill', fillColor: ['#6da33e', '#436426'] },
+          style: {
+            fill: {
+              mode: 'texture',
+              textureId: 'sage',
+              color: '#9aa882',
+              tint: 0.6,
+              scale: 1.5,
+              opacity: 0.9,
+              blend: 'multiply',
+            },
+            // Most of these are the *filled* half of a tree (the sprite is
+            // planted from `vegetacija`); feathering melts the leftover disc
+            // into the ground instead of leaving a hard green blob.
+            effects: { feather: 3, grain: 0.04, grainScale: 1.4 },
+          },
+        },
+        {
+          id: 'sh-hatch',
+          name: 'Pink hatch strokes',
+          match: { kind: 'stroke', strokeColor: ['#d19cc7'] },
+          style: {
+            fill: { mode: 'none' },
+            // 43,642 strokes: a faint tan wash rather than a pink slab. Drop
+            // `enabled` to false to hide them outright.
+            stroke: {
+              enabled: true,
+              mode: 'color',
+              color: '#cbbe98',
+              width: 0.35,
+              opacity: 0.2,
+              useSourceWidth: false,
+            },
+            effects: { feather: 0, grain: 0 },
+          },
+        },
+      ],
     },
 
     // Base sketch: the tan field/vineyard hatching plus the black linework.
@@ -107,6 +203,71 @@ export const moody: Preset = {
         useSourceWidth: false,
       },
       fill: { mode: 'color', color: '#d6c79a', opacity: 0.7 },
+      rules: [
+        {
+          id: 'sk-water',
+          name: 'Pond',
+          // The sample's only real water body: one `#2776bb` fill+stroke,
+          // 127 × 173 pt, sitting on the base sketch layer rather than on
+          // `vodotoki` (which holds the stream centrelines). Without a rule it
+          // renders as a faint tan blob under the layer's 40% opacity.
+          match: { kind: 'fill', fillColor: ['#2776bb', '#0001ff'], tolerance: 0.2 },
+          style: {
+            opacity: 1,
+            fill: {
+              mode: 'texture',
+              textureId: 'water',
+              color: '#7f95a6',
+              tint: 0.92,
+              scale: 0.15,
+              opacity: 1,
+              blend: 'normal',
+            },
+            stroke: {
+              enabled: true,
+              mode: 'color',
+              color: '#5e7385',
+              width: 0.7,
+              opacity: 0.8,
+              useSourceWidth: false,
+            },
+            effects: {
+              feather: 0.4,
+              innerShadow: {
+                enabled: true,
+                blur: 8,
+                offsetX: 0,
+                offsetY: 2,
+                color: '#33424e',
+                opacity: 0.5,
+              },
+            },
+          },
+        },
+        {
+          id: 'sk-orange',
+          name: 'Orange field hatch',
+          match: { kind: 'stroke', strokeColor: ['#f8991e'] },
+          // The engine cannot texture a stroke, so "sand" here is the sand
+          // colour STYLE-NOTE names for fields/hatches (#d6c79a), warmer and
+          // denser than the black linework around it.
+          //
+          // `opacity: 1` with the fade folded into `stroke.opacity` on purpose:
+          // a pass with layer opacity < 1 has to be composited through its own
+          // buffer, and this one is 280 strokes that need no such thing.
+          style: {
+            opacity: 1,
+            stroke: {
+              enabled: true,
+              mode: 'color',
+              color: '#d6c79a',
+              width: 0.5,
+              opacity: 0.36,
+              useSourceWidth: false,
+            },
+          },
+        },
+      ],
     },
 
     // Contours — thin, warm and faint, sitting on top of the ground texture.
@@ -120,46 +281,75 @@ export const moody: Preset = {
       },
     },
 
-    // Roads / access paths: light sandy strokes.
+    // Roads / access paths.
+    //
+    // All 13 items are stroke-only polylines and *none* of them closes — the
+    // two long yellow ones leave a 1,690 pt gap — so `fillOverride: 'all'` is
+    // what turns the buffer outline into a filled gravel corridor.
+    // `'closed'` (a ≤2 pt gap) fills nothing here; it is the right setting for
+    // CAD polygons that were written out a hair open.
     'Ceste_obm_Buffer': {
-      stroke: {
-        enabled: true,
-        color: '#d9cfae',
-        width: 2.6,
-        opacity: 0.95,
-        useSourceWidth: false,
-      },
-      effects: { feather: 0.6 },
-    },
-
-    // Water: slate blue-grey, darker at the edges.
-    'vodotoki': {
+      fillOverride: 'all',
       fill: {
         mode: 'texture',
-        textureId: 'water',
-        color: '#8399a9',
-        tint: 0.92,
-        scale: 1.3,
-        opacity: 1,
+        textureId: 'gravel',
+        color: '#d9cfae',
+        tint: 0.72,
+        scale: 0.45,
+        opacity: 0.8,
       },
       stroke: {
         enabled: true,
+        mode: 'color',
+        color: '#8c8570',
+        width: 0.5,
+        opacity: 0.65,
+        useSourceWidth: false,
+      },
+      effects: { feather: 0.4 },
+    },
+
+    // Water: the stream centrelines stay thin slate strokes; the closed pond /
+    // stream polygons are picked out by colour and given the water texture.
+    'vodotoki': {
+      fill: { mode: 'none' },
+      stroke: {
+        enabled: true,
+        mode: 'color',
         color: '#6b8193',
         width: 0.6,
         opacity: 0.65,
         useSourceWidth: false,
       },
-      effects: {
-        innerShadow: {
-          enabled: true,
-          blur: 7,
-          offsetX: 0,
-          offsetY: 2,
-          color: '#33424e',
-          opacity: 0.45,
+      effects: { feather: 0 },
+      rules: [
+        {
+          id: 'vt-water',
+          name: 'Blue water fills',
+          match: { kind: 'fill', fillColor: ['#0001ff'], tolerance: 0.18 },
+          style: {
+            fill: {
+              mode: 'texture',
+              textureId: 'water',
+              color: '#8399a9',
+              tint: 0.92,
+              scale: 0.15,
+              opacity: 1,
+            },
+            effects: {
+              feather: 0.5,
+              innerShadow: {
+                enabled: true,
+                blur: 7,
+                offsetX: 0,
+                offsetY: 2,
+                color: '#33424e',
+                opacity: 0.45,
+              },
+            },
+          },
         },
-        feather: 0.5,
-      },
+      ],
     },
 
     // Dry-stone walls: pale warm grey.

@@ -5,12 +5,44 @@
  * (`background` + `post`). The control tree is built once per selection and then
  * only *synced* on project changes, so replacing the project underneath (preset
  * applied, JSON imported, undo) never yanks focus out of a slider mid-drag.
+ *
+ * The Layer tab has three parts:
+ *
+ *  1. **Colours** — the layer's own colour census straight out of the extractor
+ *     (distinct fill / stroke colours with counts), each with a
+ *     *+ Rule from colour* button. This is how a CAD layer that mixes materials
+ *     gets taken apart: `skica hatchi` alone holds 43,642 pink hatch strokes,
+ *     the green area fills and the filled tree discs.
+ *  2. The layer's own style controls, including **Fill shapes** — the
+ *     `fillOverride` escape hatch for layers whose polygons are stroke-only.
+ *  3. **Colour rules** — a collapsible card per sub-rule, each with the same
+ *     full set of style controls, reorderable and deletable. A card shows the
+ *     *effective* style (layer merged with the rule's patch) but writes only
+ *     into the rule's patch.
+ *
+ * The tree is rebuilt when the rule *structure* changes (a rule added, removed,
+ * reordered, or re-matched); a rule's style edits only sync, so dragging a
+ * slider inside a rule card is as smooth as dragging one on the layer.
  */
 
-import { resolveStrokeMode, styleFor } from '../core/project';
+import {
+  itemAcceptsFill,
+  layerRules,
+  matchesRule,
+  patchRuleStyle,
+  resolveFillOverride,
+  resolveStrokeMode,
+  ruleFromColor,
+  ruleLayerStyle,
+  styleFor,
+} from '../core/project';
 import type {
   BlendMode,
+  FillOverride,
+  LayerRule,
   LayerStyle,
+  PlanDocument,
+  PlanItem,
   ShadowStyle,
   SpriteSetId,
   TextureId,
@@ -30,7 +62,7 @@ import {
   textureSelect,
   wideRow,
 } from './controls';
-import { clear, el } from './dom';
+import { clear, el, on } from './dom';
 import type { DeepPartial, Store } from './store';
 
 export interface Inspector {
@@ -50,6 +82,116 @@ const SPRITE_SETS: readonly (readonly [SpriteSetId, string])[] = [
   ['olive', 'Olive'],
   ['shrub', 'Shrub'],
 ];
+
+const FILL_OVERRIDES: readonly (readonly [FillOverride, string])[] = [
+  ['source', 'As in PDF'],
+  ['closed', 'Closed paths'],
+  ['all', 'All (auto-close)'],
+];
+
+/**
+ * Match tolerances offered on a rule card.
+ *
+ * A `select` rather than a slider on purpose: changing a match re-partitions the
+ * layer's items, which rebuilds the card tree — fine on a discrete `change`
+ * event, hostile in the middle of a drag.
+ */
+const TOLERANCES: readonly (readonly [string, string])[] = [
+  ['0.001', 'Exact'],
+  ['0.08', 'Close'],
+  ['0.2', 'Loose'],
+  ['0.35', 'Very loose'],
+];
+
+const MATCH_KINDS: readonly (readonly ['any' | 'fill' | 'stroke', string])[] = [
+  ['any', 'Fill or stroke'],
+  ['fill', 'Filled items'],
+  ['stroke', 'Stroked items'],
+];
+
+/* ------------------------------------------------------------------ */
+/* Colour census                                                       */
+/* ------------------------------------------------------------------ */
+
+export interface ColorStat {
+  color: string;
+  count: number;
+}
+
+/** What the extractor recorded about one set of items. */
+export interface ColorCensus {
+  fills: ColorStat[];
+  strokes: ColorStat[];
+  /** Items the PDF fills (`kind` `'fill'` / `'fillstroke'`). */
+  fillItems: number;
+  /** Items the PDF strokes. */
+  strokeItems: number;
+  /**
+   * Items a styled fill would actually paint under `fillOverride: 'source'` —
+   * source fills plus stroke-only paths that already enclose an area. Zero here
+   * is what the "no fillable shapes" hint keys on.
+   */
+  fillableItems: number;
+  total: number;
+}
+
+function emptyCensus(): ColorCensus {
+  return { fills: [], strokes: [], fillItems: 0, strokeItems: 0, fillableItems: 0, total: 0 };
+}
+
+function censusOf(items: readonly PlanItem[]): ColorCensus {
+  const fills = new Map<string, number>();
+  const strokes = new Map<string, number>();
+  let fillItems = 0;
+  let strokeItems = 0;
+  let fillableItems = 0;
+  for (const item of items) {
+    if (item.kind === 'fill' || item.kind === 'fillstroke') {
+      fillItems++;
+      if (item.fillColor) fills.set(item.fillColor, (fills.get(item.fillColor) ?? 0) + 1);
+    }
+    if (item.kind === 'stroke' || item.kind === 'fillstroke') {
+      strokeItems++;
+      if (item.strokeColor) strokes.set(item.strokeColor, (strokes.get(item.strokeColor) ?? 0) + 1);
+    }
+    // Same test the renderer paints by, so the hint can never contradict it —
+    // `objekti` is 13 stroke-only outlines that *do* fill, because they close.
+    if (itemAcceptsFill(item, 'source')) fillableItems++;
+  }
+  const rank = (m: Map<string, number>): ColorStat[] =>
+    [...m.entries()].sort((a, b) => b[1] - a[1]).map(([color, count]) => ({ color, count }));
+  return {
+    fills: rank(fills),
+    strokes: rank(strokes),
+    fillItems,
+    strokeItems,
+    fillableItems,
+    total: items.length,
+  };
+}
+
+/**
+ * `doc -> layerId -> census`. The census is a scan of every item on the layer
+ * (44k on `skica hatchi`) and the answer only depends on the document, so it is
+ * computed once and kept for as long as the document is alive.
+ */
+const censusCache = new WeakMap<PlanDocument, Map<string, ColorCensus>>();
+
+function layerCensus(doc: PlanDocument, layerId: string): ColorCensus {
+  let byLayer = censusCache.get(doc);
+  if (!byLayer) {
+    byLayer = new Map();
+    censusCache.set(doc, byLayer);
+  }
+  let census = byLayer.get(layerId);
+  if (!census) {
+    census = censusOf(doc.items.filter((i) => i.layerId === layerId));
+    byLayer.set(layerId, census);
+  }
+  return census;
+}
+
+/* ------------------------------------------------------------------ */
 
 export function createInspector(store: Store): Inspector {
   const body = el('div', { class: 'pr-panel-body pr-inspector' });
@@ -78,6 +220,16 @@ export function createInspector(store: Store): Inspector {
   let pageSyncers: (() => void)[] = [];
   let builtFor: string | null = null;
   let builtTab: 'layer' | 'page' | null = null;
+  /** Rule ids + matches the current tree was built for — see {@link sync}. */
+  let builtRules = '';
+  /** Card to open on the next rebuild (the rule the user just created). */
+  let openRuleId: string | null = null;
+
+  /** Identity of everything about the rules that changes the control *tree*. */
+  function ruleStructure(style: LayerStyle | null): string {
+    if (!style) return '';
+    return JSON.stringify(layerRules(style).map((r) => [r.id, r.match]));
+  }
 
   function rebuild(): void {
     const state = store.get();
@@ -91,6 +243,7 @@ export function createInspector(store: Store): Inspector {
     if (state.tab === 'page') {
       title.textContent = 'Page';
       subtitle.textContent = 'background & grade';
+      builtRules = '';
       buildPage();
       return;
     }
@@ -101,13 +254,15 @@ export function createInspector(store: Store): Inspector {
     if (!doc || !layer || !state.project) {
       title.textContent = 'Style';
       subtitle.textContent = '';
+      builtRules = '';
       body.appendChild(el('p', { class: 'pr-empty', text: 'Select a layer to style it.' }));
       return;
     }
 
     title.textContent = layer.name;
     subtitle.textContent = `${layer.itemCount.toLocaleString()} items`;
-    buildLayer(layer.id);
+    builtRules = ruleStructure(styleFor(state.project, layer.id));
+    buildLayer(layer.id, doc);
     sync();
   }
 
@@ -115,10 +270,11 @@ export function createInspector(store: Store): Inspector {
   /* Layer tab                                                           */
   /* ------------------------------------------------------------------ */
 
-  function buildLayer(layerId: string): void {
+  function buildLayer(layerId: string, doc: PlanDocument): void {
     const patch = (p: DeepPartial<LayerStyle>, continuous = false): void =>
       store.patchStyle(layerId, p, { continuous });
     const style = styleFor(store.get().project!, layerId);
+    const census = layerCensus(doc, layerId);
 
     /* --- header: visible + opacity --- */
     const visibleCtl = checkbox('Visible', style.visible, (v) => patch({ visible: v }));
@@ -134,16 +290,312 @@ export function createInspector(store: Store): Inspector {
       opacityCtl.set(s.opacity);
     });
     body.appendChild(
-      el(
-        'div',
-        { class: 'pr-block' },
-        wideRow(visibleCtl.el),
-        row('Opacity', opacityCtl.el),
+      el('div', { class: 'pr-block' }, wideRow(visibleCtl.el), row('Opacity', opacityCtl.el)),
+    );
+
+    /* --- colour census --- */
+    body.appendChild(buildCensusSection(layerId, census));
+
+    /* --- the layer's own style --- */
+    const controls = buildStyleControls(style, patch, { census });
+    for (const node of controls.els) body.appendChild(node);
+    syncers.push(controls.sync);
+
+    /* --- sub-rules --- */
+    body.appendChild(buildRulesSection(layerId, style, doc));
+  }
+
+  /**
+   * The colour census: every distinct fill / stroke colour the extractor saw on
+   * this layer, with a swatch, a count, and the button that turns it into a
+   * sub-rule.
+   */
+  function buildCensusSection(layerId: string, census: ColorCensus): HTMLElement {
+    const sec = section('Colours', { open: true });
+    sec.setBadge(String(census.fills.length + census.strokes.length));
+
+    const addRule = (color: string, channel: 'fill' | 'stroke'): void => {
+      const current = store.get().project;
+      if (!current) return;
+      const rule = ruleFromColor(color, channel);
+      openRuleId = rule.id;
+      store.patchStyle(layerId, { rules: [...layerRules(styleFor(current, layerId)), rule] });
+    };
+
+    const group = (label: string, stats: ColorStat[], channel: 'fill' | 'stroke'): HTMLElement => {
+      const rows = el('div', { style: { display: 'grid', gap: '3px', marginBottom: '6px' } });
+      rows.appendChild(
+        el('div', { class: 'pr-hint', text: label, style: { marginBottom: '2px' } }),
+      );
+      if (stats.length === 0) {
+        rows.appendChild(el('div', { class: 'pr-hint', text: 'none' }));
+        return rows;
+      }
+      for (const stat of stats) {
+        const swatch = el('span', {
+          style: {
+            width: '14px',
+            height: '14px',
+            borderRadius: '3px',
+            flex: '0 0 auto',
+            background: stat.color,
+            boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.18)',
+          },
+        });
+        const button = el('button', {
+          class: 'pr-mini-btn',
+          text: '+ Rule',
+          attrs: { type: 'button', title: `New rule matching ${stat.color}` },
+        });
+        on(button, 'click', () => addRule(stat.color, channel));
+        rows.appendChild(
+          el(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+            swatch,
+            el('code', {
+              text: stat.color,
+              style: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
+            }),
+            el('span', {
+              class: 'pr-hint',
+              text: `×${stat.count.toLocaleString()}`,
+              style: { flex: '1 1 auto' },
+            }),
+            button,
+          ),
+        );
+      }
+      return rows;
+    };
+
+    sec.body.append(
+      group('Fill colours', census.fills, 'fill'),
+      group('Stroke colours', census.strokes, 'stroke'),
+    );
+    if (census.fills.length + census.strokes.length > 1) {
+      sec.body.appendChild(
+        el('p', {
+          class: 'pr-hint',
+          text: 'This layer mixes colour classes. Make a rule per colour to give each its own material.',
+        }),
+      );
+    }
+    // Keep the badge honest when rules are added from elsewhere.
+    return sec.el;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Sub-rule cards                                                      */
+  /* ------------------------------------------------------------------ */
+
+  function buildRulesSection(
+    layerId: string,
+    style: LayerStyle,
+    doc: PlanDocument,
+  ): HTMLElement {
+    const rules = layerRules(style);
+    const sec = section('Colour rules', { open: rules.length > 0 });
+    sec.setBadge(rules.length ? String(rules.length) : null);
+
+    const writeRules = (next: LayerRule[], continuous = false): void => {
+      store.patchStyle(layerId, { rules: next }, { continuous });
+    };
+    const currentRules = (): LayerRule[] => {
+      const project = store.get().project;
+      return project ? [...layerRules(styleFor(project, layerId))] : [];
+    };
+
+    if (rules.length === 0) {
+      sec.body.appendChild(
+        el('p', {
+          class: 'pr-hint',
+          text: 'No rules — the whole layer paints with the style above. Add one from the Colours list.',
+        }),
+      );
+      return sec.el;
+    }
+
+    // Which items each rule claims, so a card can report its own reach and grey
+    // out fill controls that have nothing to fill. First match wins, exactly as
+    // the renderer resolves it.
+    const claimed = splitCensus(doc, layerId, rules);
+
+    rules.forEach((rule, index) => {
+      sec.body.appendChild(
+        buildRuleCard(layerId, rule, index, rules.length, claimed.get(rule.id) ?? emptyCensus(), {
+          writeRules,
+          currentRules,
+        }),
+      );
+    });
+    return sec.el;
+  }
+
+  function buildRuleCard(
+    layerId: string,
+    rule: LayerRule,
+    index: number,
+    count: number,
+    census: ColorCensus,
+    ops: {
+      writeRules(next: LayerRule[], continuous?: boolean): void;
+      currentRules(): LayerRule[];
+    },
+  ): HTMLElement {
+    /** Replace this rule (by id) with `next`, keeping the rest of the list. */
+    const replace = (next: LayerRule, continuous = false): void => {
+      ops.writeRules(
+        ops.currentRules().map((r) => (r.id === rule.id ? next : r)),
+        continuous,
+      );
+    };
+    const patchMatch = (p: Partial<LayerRule['match']>): void => {
+      const current = ops.currentRules().find((r) => r.id === rule.id) ?? rule;
+      replace({ ...current, match: { ...current.match, ...p } });
+    };
+    const patch = (p: DeepPartial<LayerStyle>, continuous = false): void => {
+      const current = ops.currentRules().find((r) => r.id === rule.id) ?? rule;
+      replace(patchRuleStyle(current, p), continuous);
+    };
+
+    const sec = section(rule.name, { open: openRuleId === rule.id });
+    sec.setBadge(`${census.total.toLocaleString()} items`);
+
+    /* --- header: name + reorder + delete --- */
+    const nameField = el('input', {
+      class: 'pr-text',
+      attrs: { type: 'text', spellcheck: 'false', value: rule.name },
+    });
+    const commitName = (): void => {
+      const current = ops.currentRules().find((r) => r.id === rule.id) ?? rule;
+      const name = nameField.value.trim() || current.name;
+      nameField.value = name;
+      replace({ ...current, name });
+      sec.el.querySelector('.pr-section-title')!.textContent = name;
+    };
+    on(nameField, 'change', commitName);
+    on(nameField, 'keydown', (ev) => {
+      if (ev.key === 'Enter') nameField.blur();
+    });
+
+    const move = (delta: number): void => {
+      const list = ops.currentRules();
+      const from = list.findIndex((r) => r.id === rule.id);
+      const to = from + delta;
+      if (from < 0 || to < 0 || to >= list.length) return;
+      const [moved] = list.splice(from, 1);
+      list.splice(to, 0, moved);
+      ops.writeRules(list);
+    };
+    const up = miniButton('↑', 'Move earlier (matched first)', () => move(-1), index === 0);
+    const down = miniButton('↓', 'Move later', () => move(1), index === count - 1);
+    const del = miniButton('✕', 'Delete rule', () => {
+      ops.writeRules(ops.currentRules().filter((r) => r.id !== rule.id));
+    });
+
+    sec.body.append(
+      row('Name', nameField),
+      wideRow(
+        el(
+          'div',
+          { style: { display: 'flex', gap: '4px', justifyContent: 'flex-end' } },
+          up,
+          down,
+          del,
+        ),
       ),
     );
 
+    /* --- match --- */
+    const kindCtl = select(MATCH_KINDS, rule.match.kind ?? 'any', (v) =>
+      patchMatch({ kind: v }),
+    );
+    const fillColors = colorListInput(
+      rule.match.fillColor ?? null,
+      (v) => patchMatch({ fillColor: v ?? undefined }),
+      TREE_COLOR_SUGGESTIONS,
+    );
+    const strokeColors = colorListInput(rule.match.strokeColor ?? null, (v) =>
+      patchMatch({ strokeColor: v ?? undefined }),
+    );
+    const tolerance = select(
+      TOLERANCES,
+      nearestTolerance(rule.match.tolerance),
+      (v) => patchMatch({ tolerance: Number(v) }),
+    );
+    sec.body.append(
+      el(
+        'div',
+        { class: 'pr-subblock' },
+        row('Applies to', kindCtl.el),
+        row('Fill colours', fillColors.el, 'Match the item’s own PDF fill colour'),
+        row('Stroke colours', strokeColors.el, 'Match the item’s own PDF stroke colour'),
+        row('Tolerance', tolerance.el, 'How far a colour may be from the listed ones'),
+      ),
+    );
+
+    /* --- the rule's own style --- */
+    const controls = buildStyleControls(ruleLayerStyle(currentLayerStyle(layerId), rule), patch, {
+      census,
+      compact: true,
+      includeOpacity: true,
+    });
+    for (const node of controls.els) sec.body.appendChild(node);
+
+    syncers.push((s) => {
+      const live = layerRules(s).find((r) => r.id === rule.id);
+      if (!live) return;
+      if (document.activeElement !== nameField) nameField.value = live.name;
+      controls.sync(ruleLayerStyle(s, live));
+    });
+
+    sec.el.classList.add('pr-rule-card');
+    sec.el.style.borderLeft = '2px solid var(--pr-accent-dim)';
+    return sec.el;
+  }
+
+  function currentLayerStyle(layerId: string): LayerStyle {
+    const project = store.get().project;
+    return project ? styleFor(project, layerId) : ({} as LayerStyle);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Style controls (shared by the layer and by every rule card)         */
+  /* ------------------------------------------------------------------ */
+
+  interface StyleControls {
+    els: HTMLElement[];
+    sync(style: LayerStyle): void;
+  }
+
+  function buildStyleControls(
+    style: LayerStyle,
+    patch: (p: DeepPartial<LayerStyle>, continuous?: boolean) => void,
+    opts: { census?: ColorCensus | null; compact?: boolean; includeOpacity?: boolean } = {},
+  ): StyleControls {
+    const els: HTMLElement[] = [];
+    const subSyncers: ((s: LayerStyle) => void)[] = [];
+    const compact = opts.compact === true;
+    const census = opts.census ?? null;
+
+    if (opts.includeOpacity) {
+      const opacity = slider({
+        min: 0,
+        max: 1,
+        step: 0.01,
+        value: style.opacity,
+        onChange: (v, c) => patch({ opacity: v }, c),
+      });
+      subSyncers.push((s) => opacity.set(s.opacity));
+      els.push(el('div', { class: 'pr-subblock' }, row('Opacity', opacity.el)));
+    }
+
     /* --- fill --- */
-    const fillSec = section('Fill');
+    const fillSec = section('Fill', { open: !compact });
+    const fillOverride = select(FILL_OVERRIDES, resolveFillOverride(style), (v) =>
+      patch({ fillOverride: v }),
+    );
     const fillMode = select(
       [
         ['none', 'Source colour'],
@@ -196,7 +648,11 @@ export function createInspector(store: Store): Inspector {
     const scaleRow = row('Scale', fillScale.el);
     const rotationRow = row('Rotation', fillRotation.el);
     const tintRow = row('Tint', fillTint.el, 'How far the texture is pulled towards Colour');
-    fillSec.body.append(
+    // Everything below "Fill shapes" is what greys out when the items in scope
+    // have nothing fillable — the override itself has to stay reachable.
+    const paintGroup = el(
+      'div',
+      {},
       row('Mode', fillMode.el),
       colorRow,
       textureRow,
@@ -206,7 +662,24 @@ export function createInspector(store: Store): Inspector {
       row('Opacity', fillOpacity.el),
       row('Blend', fillBlend.el),
     );
-    syncers.push((s) => {
+    const noFillHint = el('p', {
+      class: 'pr-hint',
+      text: 'no fillable shapes on this layer — use Fill shapes override',
+      style: { color: 'var(--pr-danger)', margin: '2px 0 6px' },
+    });
+    noFillHint.hidden = true;
+    fillSec.body.append(
+      row(
+        'Fill shapes',
+        fillOverride.el,
+        'Which stroke-only paths the fill is allowed to close and fill',
+      ),
+      noFillHint,
+      paintGroup,
+    );
+    subSyncers.push((s) => {
+      const override = resolveFillOverride(s);
+      fillOverride.set(override);
       fillMode.set(s.fill.mode);
       fillColor.set(s.fill.color);
       fillTexture.set(s.fill.textureId);
@@ -221,12 +694,25 @@ export function createInspector(store: Store): Inspector {
       scaleRow.hidden = !tex;
       rotationRow.hidden = !tex;
       tintRow.hidden = !tex;
-      fillSec.setBadge(s.fill.mode === 'none' ? null : s.fill.mode);
+      // Nothing on this layer would take a fill, and the override is not
+      // opting anything in.
+      const inert = census !== null && census.fillableItems === 0 && override === 'source';
+      noFillHint.hidden = !inert;
+      paintGroup.classList.toggle('is-inert', inert);
+      paintGroup.style.opacity = inert ? '0.45' : '';
+      paintGroup.style.pointerEvents = inert ? 'none' : '';
+      fillSec.setBadge(
+        override !== 'source'
+          ? `${s.fill.mode === 'none' ? 'source' : s.fill.mode} · ${override}`
+          : s.fill.mode === 'none'
+            ? null
+            : s.fill.mode,
+      );
     });
-    body.appendChild(fillSec.el);
+    els.push(fillSec.el);
 
     /* --- stroke --- */
-    const strokeSec = section('Stroke');
+    const strokeSec = section('Stroke', { open: !compact });
     const strokeOn = checkbox('Draw strokes', style.stroke.enabled, (v) =>
       patch({ stroke: { enabled: v } }),
     );
@@ -270,7 +756,11 @@ export function createInspector(store: Store): Inspector {
     const widthRow = row('Width', strokeWidth.el);
     // Kept visible in both modes: under "From PDF" this colour is still the
     // fallback for source-stroked items that carry no stroke colour of their own.
-    const strokeColorRow = row('Colour', strokeColor.el, 'Override colour, and the fallback when the PDF item has none');
+    const strokeColorRow = row(
+      'Colour',
+      strokeColor.el,
+      'Override colour, and the fallback when the PDF item has none',
+    );
     strokeSec.body.append(
       wideRow(strokeOn.el),
       row('Colour source', strokeColorMode.el, "Keep the PDF's stroke colours, or override them"),
@@ -281,7 +771,7 @@ export function createInspector(store: Store): Inspector {
       row('Opacity', strokeOpacity.el),
       row('Blend', strokeBlend.el),
     );
-    syncers.push((s) => {
+    subSyncers.push((s) => {
       strokeOn.set(s.stroke.enabled);
       strokeColorMode.set(resolveStrokeMode(s.stroke));
       strokeColor.set(s.stroke.color);
@@ -294,7 +784,7 @@ export function createInspector(store: Store): Inspector {
       strokeSec.el.classList.toggle('is-disabled', !s.stroke.enabled);
       strokeSec.setBadge(s.stroke.enabled ? null : 'hidden');
     });
-    body.appendChild(strokeSec.el);
+    els.push(strokeSec.el);
 
     /* --- effects --- */
     const fxSec = section('Effects', { open: false });
@@ -321,7 +811,11 @@ export function createInspector(store: Store): Inspector {
       suffix: '×',
       onChange: (v, c) => patch({ effects: { grainScale: v } }, c),
     });
-    fxSec.body.append(row('Edge feather', feather.el), row('Grain', grain.el), row('Grain scale', grainScale.el));
+    fxSec.body.append(
+      row('Edge feather', feather.el),
+      row('Grain', grain.el),
+      row('Grain scale', grainScale.el),
+    );
 
     const drop = shadowGroup('Drop shadow', style.effects.dropShadow, (p, c) =>
       patch({ effects: { dropShadow: p } }, c),
@@ -330,7 +824,7 @@ export function createInspector(store: Store): Inspector {
       patch({ effects: { innerShadow: p } }, c),
     );
     fxSec.body.append(drop.el, inner.el);
-    syncers.push((s) => {
+    subSyncers.push((s) => {
       feather.set(s.effects.feather);
       grain.set(s.effects.grain);
       grainScale.set(s.effects.grainScale);
@@ -343,7 +837,7 @@ export function createInspector(store: Store): Inspector {
         s.effects.innerShadow.enabled;
       fxSec.setBadge(active ? 'on' : null);
     });
-    body.appendChild(fxSec.el);
+    els.push(fxSec.el);
 
     /* --- symbols --- */
     const symSec = section('Symbols', { open: false });
@@ -428,7 +922,7 @@ export function createInspector(store: Store): Inspector {
       symShadow.el,
     );
     symSec.body.append(row('Mode', symMode.el), symBody);
-    syncers.push((s) => {
+    subSyncers.push((s) => {
       symMode.set(s.symbols.mode);
       spriteSet.set(s.symbols.spriteSet);
       symScale.set(s.symbols.scale);
@@ -443,7 +937,14 @@ export function createInspector(store: Store): Inspector {
       symBody.hidden = s.symbols.mode === 'none';
       symSec.setBadge(s.symbols.mode === 'trees' ? 'trees' : null);
     });
-    body.appendChild(symSec.el);
+    els.push(symSec.el);
+
+    return {
+      els,
+      sync(s) {
+        for (const fn of subSyncers) fn(s);
+      },
+    };
   }
 
   /* ------------------------------------------------------------------ */
@@ -596,6 +1097,13 @@ export function createInspector(store: Store): Inspector {
     const { project, selectedLayerId } = state;
     if (!project || !selectedLayerId) return;
     const style = styleFor(project, selectedLayerId);
+    // Adding, deleting, reordering or re-matching a rule changes the *shape* of
+    // the control tree; a rule's style edits only need a sync.
+    if (ruleStructure(style) !== builtRules) {
+      rebuild();
+      openRuleId = null;
+      return;
+    }
     for (const fn of syncers) fn(style);
   }
 
@@ -614,6 +1122,82 @@ export function createInspector(store: Store): Inspector {
       off();
     },
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function miniButton(
+  label: string,
+  title: string,
+  onClick: () => void,
+  disabled = false,
+): HTMLButtonElement {
+  const button = el('button', {
+    class: 'pr-mini-btn',
+    text: label,
+    attrs: { type: 'button', title },
+  });
+  button.disabled = disabled;
+  if (disabled) button.style.opacity = '0.35';
+  on(button, 'click', onClick);
+  return button;
+}
+
+/** Snap a stored tolerance onto the nearest offered option. */
+function nearestTolerance(value: number | undefined): string {
+  const target = value ?? 0.08;
+  let best = TOLERANCES[1][0];
+  let bestDelta = Infinity;
+  for (const [v] of TOLERANCES) {
+    const delta = Math.abs(Number(v) - target);
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      best = v;
+    }
+  }
+  return best;
+}
+
+/**
+ * Per-rule censuses for one layer, resolved the way the renderer does it:
+ * first matching rule wins, and everything unclaimed belongs to the base pass.
+ *
+ * Memoised on `(layerId, rule matches)` because the caller rebuilds the card
+ * tree whenever a match changes, and a rebuild would otherwise rescan 44k items.
+ */
+const splitCensusCache = new WeakMap<PlanDocument, Map<string, Map<string, ColorCensus>>>();
+
+function splitCensus(
+  doc: PlanDocument,
+  layerId: string,
+  rules: readonly LayerRule[],
+): Map<string, ColorCensus> {
+  const key = `${layerId}|${JSON.stringify(rules.map((r) => [r.id, r.match]))}`;
+  let byKey = splitCensusCache.get(doc);
+  if (!byKey) {
+    byKey = new Map();
+    splitCensusCache.set(doc, byKey);
+  }
+  const cached = byKey.get(key);
+  if (cached) return cached;
+
+  const buckets = new Map<string, PlanItem[]>();
+  for (const rule of rules) buckets.set(rule.id, []);
+  for (const item of doc.items) {
+    if (item.layerId !== layerId) continue;
+    for (const rule of rules) {
+      if (matchesRule(item, rule.match)) {
+        buckets.get(rule.id)?.push(item);
+        break;
+      }
+    }
+  }
+  const out = new Map<string, ColorCensus>();
+  for (const [id, items] of buckets) out.set(id, censusOf(items));
+  byKey.set(key, out);
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -689,4 +1273,3 @@ function shadowGroup(
     },
   };
 }
-
