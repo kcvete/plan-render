@@ -32,7 +32,7 @@ import { el, on } from './dom';
 import type { Store } from './store';
 
 /** Most swatches a row will show. Past this the row stops being scannable. */
-export const MAX_PALETTE_COLORS = 24;
+const MAX_PALETTE_COLORS = 24;
 
 export interface PaletteColor {
   /** `#rrggbb`. */
@@ -57,7 +57,7 @@ const paletteCache = new WeakMap<PlanDocument, PaletteColor[]>();
  * One pass over all 48k items, cached on the document — the answer cannot
  * change while a document is loaded.
  */
-export function documentPalette(doc: PlanDocument): PaletteColor[] {
+function documentPalette(doc: PlanDocument): PaletteColor[] {
   const hit = paletteCache.get(doc);
   if (hit) return hit;
   const byColor = new Map<string, PaletteColor>();
@@ -88,7 +88,7 @@ export function documentPalette(doc: PlanDocument): PaletteColor[] {
 }
 
 /** `#6da33e · 1,204 fills · 33 strokes` — the swatch's tooltip. */
-export function describeColor(entry: PaletteColor): string {
+function describeColor(entry: PaletteColor): string {
   const parts: string[] = [];
   if (entry.fills > 0) parts.push(`${entry.fills.toLocaleString()} fill${entry.fills === 1 ? '' : 's'}`);
   if (entry.strokes > 0) {
@@ -143,14 +143,6 @@ export function installPaletteSource(store: Store): () => void {
     off();
     if (source === store) source = null;
   };
-}
-
-export function currentPalette(): readonly PaletteColor[] {
-  return palette;
-}
-
-export function currentRecents(): readonly string[] {
-  return recents;
 }
 
 /**

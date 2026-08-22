@@ -36,9 +36,9 @@
 import type { HatchPatternId, PatternStyle } from '../types';
 
 /** Minimum hatch pitch, page pt. Below this a hatch is a solid smear. */
-export const MIN_SPACING_PT = 0.4;
+const MIN_SPACING_PT = 0.4;
 /** Minimum mark weight, page pt. */
-export const MIN_WEIGHT_PT = 0.05;
+const MIN_WEIGHT_PT = 0.05;
 
 export const PATTERN_IDS: readonly HatchPatternId[] = [
   'lines',

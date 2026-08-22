@@ -41,9 +41,9 @@ const STORE_META = 'meta';
 const LAST_KEY = 'last';
 
 /** How long a burst of commits is allowed to keep pushing the write out. */
-export const SAVE_DEBOUNCE_MS = 1000;
+const SAVE_DEBOUNCE_MS = 1000;
 /** Sessions kept. Older ones (and their PDFs) are pruned on every save. */
-export const MAX_SESSIONS = 8;
+const MAX_SESSIONS = 8;
 
 /** The light half of a session — everything the Recent list needs. */
 export interface SessionRecord {
@@ -437,7 +437,7 @@ export function thumbnailFrom(
  * `src/main.ts`), and neither owns the other. One window event beats threading
  * an optional callback through two constructors.
  */
-export const RECENT_EVENT = 'plan-render:recent';
+const RECENT_EVENT = 'plan-render:recent';
 
 export function requestRecentPanel(): void {
   window.dispatchEvent(new CustomEvent(RECENT_EVENT));
@@ -658,7 +658,7 @@ export function createStartPanel(cb: StartPanelCallbacks): StartPanel {
 }
 
 /** "3 minutes ago" / "yesterday" — a timestamp nobody has to decode. */
-export function relativeTime(at: number, now = Date.now()): string {
+function relativeTime(at: number, now = Date.now()): string {
   const s = Math.max(0, Math.round((now - at) / 1000));
   if (s < 45) return 'just now';
   const m = Math.round(s / 60);

@@ -204,7 +204,7 @@ const DEFAULT_TOLERANCE = 0.1;
 const DEFAULT_IMAGE_DPI = 150;
 
 /** The one layer every annotation entity goes on. */
-export const DXF_ANNOTATION_LAYER = 'ANNOTATIONS';
+const DXF_ANNOTATION_LAYER = 'ANNOTATIONS';
 
 /**
  * Ascender / em-box-middle offsets above the baseline, in em.
@@ -366,7 +366,7 @@ function flattenCubic(
  * at a fixed 8 steps per curve and drops the close flag — both of which a DXF
  * needs to keep, so this walks the data itself.
  */
-export function flattenSubpaths(data: PathData, tol = DEFAULT_TOLERANCE): Subpath[] {
+function flattenSubpaths(data: PathData, tol = DEFAULT_TOLERANCE): Subpath[] {
   const tolSq = Math.max(1e-9, tol * tol);
   const subs: Subpath[] = [];
   let cur: Subpath | null = null;
@@ -530,7 +530,7 @@ function cubicSegments(data: PathData): number[][] {
 /* ------------------------------------------------------------------ */
 
 /** Colour a filled item ends up with, `0xRRGGBB` or `null` when it does not fill. */
-export function resolveFillColor(item: PlanItem, style: LayerStyle): number | null {
+function resolveFillColor(item: PlanItem, style: LayerStyle): number | null {
   if (item.kind !== 'fill' && item.kind !== 'fillstroke') return null;
   // A textured fill has no single colour — the raster carries the look — so the
   // outline keeps the item's own colour. That is also what keeps a mixed layer
@@ -552,7 +552,7 @@ export function resolveFillColor(item: PlanItem, style: LayerStyle): number | nu
  * their PDF colour and width, on a frozen sub-layer, so the drawing is complete
  * without cluttering the styled view.
  */
-export function resolveStrokeColor(
+function resolveStrokeColor(
   item: PlanItem,
   style: LayerStyle,
   includeHidden = false,
@@ -599,7 +599,7 @@ function resolveWidthPt(item: PlanItem, style: LayerStyle): number {
  * Symbol-replaced items are not drawn as themselves (their vector form would
  * double up on the raster); they become a `CIRCLE` on a `__trees` sub-layer.
  */
-export function symbolCircle(item: PlanItem, style: LayerStyle): CircleInfo | null {
+function symbolCircle(item: PlanItem, style: LayerStyle): CircleInfo | null {
   const sym = style.symbols;
   if (sym.mode !== 'trees') return null;
   let circle = item.isCircleLike ? item.circle : null;
@@ -618,11 +618,6 @@ export function symbolCircle(item: PlanItem, style: LayerStyle): CircleInfo | nu
   const fill = item.fillColor?.toLowerCase();
   const stroke = item.strokeColor?.toLowerCase();
   return wanted.some((c) => c === fill || c === stroke) ? circle : null;
-}
-
-/** {@link symbolCircle} as a predicate. */
-export function isSymbolReplaced(item: PlanItem, style: LayerStyle): boolean {
-  return symbolCircle(item, style) !== null;
 }
 
 /* ------------------------------------------------------------------ */

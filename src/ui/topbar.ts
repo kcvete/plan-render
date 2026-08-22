@@ -788,7 +788,7 @@ function iconButton(name: string, title: string, fn: () => void): HTMLButtonElem
  * PDF used to report a plain "Imported <file>" while every layer quietly fell
  * back to its default style.
  */
-export function importSummary(fileName: string, r: RetargetResult): string {
+function importSummary(fileName: string, r: RetargetResult): string {
   if (r.total === 0) return `Imported ${fileName} — it contains no layer styles`;
   const matched = r.byId + r.byName;
   if (matched === 0) {

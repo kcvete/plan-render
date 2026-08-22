@@ -91,31 +91,6 @@ export function toPathSegments(data: PathData): PathSeg[] {
   return segs;
 }
 
-/** Build a `PathData` from readable segments (used by presets / tests). */
-export function fromPathSegments(segs: PathSeg[]): PathData {
-  const out: number[] = [];
-  for (const s of segs) {
-    switch (s.op) {
-      case 'M':
-        out.push(PathCmd.MoveTo, s.x, s.y);
-        break;
-      case 'L':
-        out.push(PathCmd.LineTo, s.x, s.y);
-        break;
-      case 'C':
-        out.push(PathCmd.CurveTo, s.x1, s.y1, s.x2, s.y2, s.x, s.y);
-        break;
-      case 'Q':
-        out.push(PathCmd.QuadTo, s.x1, s.y1, s.x, s.y);
-        break;
-      case 'Z':
-        out.push(PathCmd.Close);
-        break;
-    }
-  }
-  return new Float32Array(out);
-}
-
 const EMPTY_RECT: Rect = { x: 0, y: 0, w: 0, h: 0 };
 
 /**
@@ -162,7 +137,7 @@ export function pathBounds(data: PathData): Rect {
 }
 
 /** Count `MoveTo` commands — i.e. the number of subpaths. */
-export function countSubpaths(data: PathData): number {
+function countSubpaths(data: PathData): number {
   let count = 0;
   for (let i = 0, n = data.length; i < n; ) {
     const cmd = data[i++];
@@ -172,7 +147,7 @@ export function countSubpaths(data: PathData): number {
   return count;
 }
 
-export function cmdArgCount(cmd: number): number {
+function cmdArgCount(cmd: number): number {
   switch (cmd) {
     case PathCmd.MoveTo:
     case PathCmd.LineTo:

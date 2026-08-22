@@ -17,12 +17,12 @@ export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
  */
 export type Ctx2D = CanvasRenderingContext2D;
 
-export const HAS_OFFSCREEN = typeof OffscreenCanvas !== 'undefined';
+const HAS_OFFSCREEN = typeof OffscreenCanvas !== 'undefined';
 
 /** Hard ceiling for a single canvas dimension (Chrome refuses past 16384). */
-export const CANVAS_DIM_LIMIT = 16384;
+const CANVAS_DIM_LIMIT = 16384;
 /** Chrome caps total canvas *area* around 2^28 px; stay under it. */
-export const CANVAS_AREA_LIMIT = 268_000_000;
+const CANVAS_AREA_LIMIT = 268_000_000;
 
 export function createCanvas(width: number, height: number): AnyCanvas {
   const w = Math.max(1, Math.round(width));
@@ -40,7 +40,7 @@ export function canvasFits(width: number, height: number): boolean {
   );
 }
 
-export function clearCanvas(canvas: AnyCanvas): void {
+function clearCanvas(canvas: AnyCanvas): void {
   const ctx = get2d(canvas);
   resetCtx(ctx);
   ctx.clearRect(0, 0, canvas.width, canvas.height);

@@ -91,8 +91,8 @@ export interface HistoryStatus {
   redoLabel: string | null;
 }
 
-export const DEFAULT_HISTORY_LIMIT = 200;
-export const DEFAULT_QUIET_MS = 400;
+const DEFAULT_HISTORY_LIMIT = 200;
+const DEFAULT_QUIET_MS = 400;
 
 export class History<T> {
   private entries: HistoryEntry<T>[] = [];
@@ -238,7 +238,7 @@ export class History<T> {
  * coalesces and moving to the next one starts a new undo step. Arrays and
  * primitives terminate the walk: a `rules` array is one key, not one per rule.
  */
-export function patchPaths(patch: unknown, prefix = ''): string[] {
+function patchPaths(patch: unknown, prefix = ''): string[] {
   if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
     return [prefix || '*'];
   }

@@ -196,7 +196,7 @@ const RING_STEPS = 6;
  * loses the ring boundaries an even-odd interior test needs (a polygon with a
  * hole would otherwise read as one self-crossing ring).
  */
-export function pathRings(data: PathData): Float64Array[] {
+function pathRings(data: PathData): Float64Array[] {
   const rings: Float64Array[] = [];
   let cur: number[] = [];
   let cx = 0;
@@ -268,7 +268,7 @@ export function pathRings(data: PathData): Float64Array[] {
 }
 
 /** Total absolute area of a ring set (shoelace). */
-export function ringsArea(rings: readonly Float64Array[]): number {
+function ringsArea(rings: readonly Float64Array[]): number {
   let total = 0;
   for (const ring of rings) {
     const n = ring.length >> 1;
@@ -387,7 +387,7 @@ function maskHas(mask: CoverageMask, x: number, y: number): boolean {
  * Blue noise rather than a jittered grid: a grid leaves visible rows once the
  * crowns overlap, and pure dart-throwing clumps. Returns a flat `[x, y, …]`.
  */
-export function poissonInRings(
+function poissonInRings(
   rings: readonly Float64Array[],
   rule: CanvasFillRule,
   spacing: number,

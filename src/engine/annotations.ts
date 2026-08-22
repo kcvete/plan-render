@@ -245,7 +245,7 @@ function northUnitShapes(style: NorthArrowSettings['style']): {
 }
 
 /** North-arrow shapes in page pt, rotated and placed. */
-export function northArrowShapes(settings: NorthArrowSettings): AnnotShape[] {
+function northArrowShapes(settings: NorthArrowSettings): AnnotShape[] {
   if (!settings.enabled || settings.size <= 0) return [];
   const H = settings.size;
   const theta = (settings.rotation * Math.PI) / 180;
@@ -362,7 +362,7 @@ export function planScaleBar(settings: ScaleBarSettings, scale: PlanScale): Scal
   return { stepMetres, metres, lengthPt: metres / mPerPt, segments };
 }
 
-export function scaleBarShapes(settings: ScaleBarSettings, scale: PlanScale): AnnotShape[] {
+function scaleBarShapes(settings: ScaleBarSettings, scale: PlanScale): AnnotShape[] {
   if (!settings.enabled) return [];
   const plan = planScaleBar(settings, scale);
   const { x, y } = settings;
@@ -519,7 +519,7 @@ export function fitLabel(text: string, maxWidthPt: number, fontSize: number): st
   return `${text.slice(0, max - 1).trimEnd()}…`;
 }
 
-export function legendShapes(
+function legendShapes(
   settings: LegendSettings,
   entries: readonly LegendEntry[],
   page?: PageSize,
@@ -626,7 +626,7 @@ export function legendShapes(
  * `haloColor` is the sheet's background colour, so the halo reads as paper
  * showing through rather than as an outline drawn round the glyphs.
  */
-export function labelShapes(
+function labelShapes(
   labels: readonly TextLabel[],
   haloColor = '#ffffff',
 ): AnnotShape[] {
@@ -757,12 +757,6 @@ export function annotationShapes(doc: PlanDocument, project: Project): AnnotShap
   return [...parts.legend, ...parts.scaleBar, ...parts.north, ...parts.labels];
 }
 
-/** True when the project draws no annotations at all — the usual case. */
-export function hasAnnotations(project: Project, doc: PlanDocument): boolean {
-  const a = resolveAnnotations(project, doc.pageSize);
-  return a.north.enabled || a.scaleBar.enabled || a.legend.enabled || a.labels.length > 0;
-}
-
 /* ------------------------------------------------------------------ */
 /* Swatch assets                                                       */
 /* ------------------------------------------------------------------ */
@@ -795,7 +789,7 @@ export interface SwatchAssets {
   sprite(entry: LegendEntry): TreeSprite | null;
 }
 
-export const EMPTY_SWATCH_ASSETS: SwatchAssets = {
+const EMPTY_SWATCH_ASSETS: SwatchAssets = {
   texture: () => null,
   sprite: () => null,
 };
@@ -1025,7 +1019,7 @@ function roundRect(ctx: Ctx2D, x: number, y: number, w: number, h: number, r: nu
  * layer's own stroke (as an outline, or as a line across the chip when the
  * layer is stroke-only, which is how a contour layer should read).
  */
-export function drawSwatch(ctx: Ctx2D, swatch: AnnotSwatch, assets: SwatchAssets): void {
+function drawSwatch(ctx: Ctx2D, swatch: AnnotSwatch, assets: SwatchAssets): void {
   const { x, y, w, h } = swatch;
   const style = swatch.entry.style;
   const fill = style.fill;

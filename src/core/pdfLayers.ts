@@ -233,7 +233,7 @@ export async function extractPlanDocument(
   }
 }
 
-export async function extractPageDocument(
+async function extractPageDocument(
   pdf: PDFDocumentProxy,
   page: PDFPageProxy,
   options: ExtractOptions = {},

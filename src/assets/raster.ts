@@ -126,20 +126,6 @@ export function field(size: number): Float32Array {
   return new Float32Array(size * size);
 }
 
-/** In-place normalise a field to `[0, 1]` (no-op when it is already flat). */
-export function normalizeField(f: Float32Array): void {
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (let i = 0; i < f.length; i++) {
-    const x = f[i] as number;
-    if (x < lo) lo = x;
-    if (x > hi) hi = x;
-  }
-  const d = hi - lo;
-  if (!(d > 1e-6)) return;
-  for (let i = 0; i < f.length; i++) f[i] = ((f[i] as number) - lo) / d;
-}
-
 /**
  * Separable box blur, 3 passes ≈ Gaussian.
  *

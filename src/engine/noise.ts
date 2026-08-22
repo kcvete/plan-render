@@ -69,34 +69,3 @@ export function fbm2D(
   }
   return norm > 0 ? sum / norm : 0;
 }
-
-/**
- * A seamless monochrome noise tile as RGBA `ImageData`, ready for a repeat
- * pattern. `cell` is the lattice cell size in px (1 = per-pixel white noise).
- */
-export function noiseTile(
-  size: number,
-  seed: number,
-  cell = 1,
-  octaves = 1,
-): ImageData {
-  const data = new Uint8ClampedArray(size * size * 4);
-  const period = Math.max(1, Math.round(size / cell));
-  const inv = period / size;
-  let p = 0;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const n =
-        octaves <= 1
-          ? valueNoise2D(x * inv, y * inv, period, seed)
-          : fbm2D(x * inv, y * inv, period, seed, { octaves });
-      const v = Math.round(n * 255);
-      data[p] = v;
-      data[p + 1] = v;
-      data[p + 2] = v;
-      data[p + 3] = 255;
-      p += 4;
-    }
-  }
-  return new ImageData(data, size, size);
-}

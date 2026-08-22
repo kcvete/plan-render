@@ -29,10 +29,6 @@ export function noisePattern(ctx: Ctx2D, cellPx: number, seed: number): CanvasPa
   return ctx.createPattern(tile, 'repeat');
 }
 
-export function clearGrainCache(): void {
-  cache.clear();
-}
-
 function buildTile(cell: number, seed: number): AnyCanvas {
   const data = new Uint8ClampedArray(TILE * TILE * 4);
   const period = Math.max(1, Math.round(TILE / cell));

@@ -41,16 +41,3 @@ export function maxScaleOf(m: Matrix): number {
   const disc = Math.sqrt(Math.max(0, t * t - 4 * det * det));
   return Math.sqrt(Math.max(0, (t + disc) / 2));
 }
-
-export function invert(m: Matrix): Matrix | null {
-  const det = m[0] * m[3] - m[1] * m[2];
-  if (!det) return null;
-  return [
-    m[3] / det,
-    -m[1] / det,
-    -m[2] / det,
-    m[0] / det,
-    (m[2] * m[5] - m[3] * m[4]) / det,
-    (m[1] * m[4] - m[0] * m[5]) / det,
-  ];
-}

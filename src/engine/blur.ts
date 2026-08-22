@@ -62,7 +62,7 @@ interface Kernel {
 const kernelCache = new Map<number, Kernel>();
 
 /** Discrete gaussian collapsed into linear-sampling pairs. */
-export function gaussianKernel(sigma: number): Kernel {
+function gaussianKernel(sigma: number): Kernel {
   const key = Math.round(sigma * 100);
   const cached = kernelCache.get(key);
   if (cached) return cached;
@@ -493,7 +493,7 @@ class Canvas2DBlur implements BlurBackend {
 }
 
 /** In-place triple box blur approximating a gaussian of the given sigma. */
-export function boxBlurRgba(image: ImageData, sigma: number): void {
+function boxBlurRgba(image: ImageData, sigma: number): void {
   if (sigma < MIN_SIGMA) return;
   // Box sizes per Wojciech Jarosz's "Fast Image Convolutions".
   const n = 3;

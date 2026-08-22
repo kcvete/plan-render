@@ -31,14 +31,6 @@ export function parseHex(hex: string, fallback: Rgb = { r: 0, g: 0, b: 0 }): Rgb
   };
 }
 
-export function toHex({ r, g, b }: Rgb): string {
-  const c = (v: number): string =>
-    Math.max(0, Math.min(255, Math.round(v)))
-      .toString(16)
-      .padStart(2, '0');
-  return `#${c(r)}${c(g)}${c(b)}`;
-}
-
 /** `rgba(r, g, b, a)` — used wherever a style opacity has to fold into the colour. */
 export function rgba(hex: string, alpha: number): string {
   const { r, g, b } = parseHex(hex);

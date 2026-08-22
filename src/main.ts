@@ -411,7 +411,7 @@ function presetIdFor(opts: OpenOptions): string {
   return opts.preset ?? DEFAULT_PRESET;
 }
 
-export async function openPdf(
+async function openPdf(
   source: ArrayBuffer | string,
   label = 'document',
   opts: OpenOptions = {},
@@ -565,7 +565,7 @@ function carryProject(next: PlanDocument, retained: Project): Project | null {
  * out of it — same file, same hash, and the saved project is the one that was
  * already filed.
  */
-export async function switchPage(page: number): Promise<void> {
+async function switchPage(page: number): Promise<void> {
   if (!docBytes) return;
   const target = Math.min(Math.max(1, Math.round(page) || 1), docPageCount);
   if (target === docPage) return;

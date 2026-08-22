@@ -8,7 +8,7 @@
  */
 
 /** 32-bit integer avalanche (a variant of the classic murmur finaliser). */
-export function hashInt(x: number): number {
+function hashInt(x: number): number {
   let h = x | 0;
   h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
   h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
@@ -32,11 +32,6 @@ export function hash3i(x: number, y: number, z: number, seed: number): number {
 /** uint32 → float in `[0, 1)`. */
 export function toUnit(h: number): number {
   return (h >>> 8) / 0x1000000;
-}
-
-/** Hash a 2D lattice coordinate → float in `[0, 1)`. */
-export function hash2f(x: number, y: number, seed: number): number {
-  return toUnit(hash2i(x, y, seed));
 }
 
 /** Classic `mulberry32` stream PRNG — fast, tiny, good enough for art. */

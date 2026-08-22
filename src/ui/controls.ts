@@ -314,7 +314,7 @@ export function segmented<T extends string>(
   return { el: wrap, set };
 }
 
-export const BLEND_MODES: readonly (readonly [BlendMode, string])[] = [
+const BLEND_MODES: readonly (readonly [BlendMode, string])[] = [
   ['normal', 'Normal'],
   ['multiply', 'Multiply'],
   ['screen', 'Screen'],
@@ -441,14 +441,14 @@ export function textureSelect(
 /* Dash pattern                                                        */
 /* ------------------------------------------------------------------ */
 
-export const DASH_PRESETS: Record<string, number[]> = {
+const DASH_PRESETS: Record<string, number[]> = {
   solid: [],
   dashed: [6, 4],
   dotted: [0.6, 3],
   'dash-dot': [8, 3, 0.6, 3],
 };
 
-export function dashName(dash: readonly number[]): string {
+function dashName(dash: readonly number[]): string {
   for (const [name, pattern] of Object.entries(DASH_PRESETS)) {
     if (pattern.length === dash.length && pattern.every((v, i) => v === dash[i])) return name;
   }
@@ -500,7 +500,7 @@ export function dashControl(
   return { el: wrap, set };
 }
 
-export function parseDash(text: string): number[] {
+function parseDash(text: string): number[] {
   return text
     .split(/[\s,]+/)
     .map((n) => Number(n))

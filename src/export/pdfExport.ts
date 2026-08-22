@@ -139,7 +139,7 @@ export interface PdfExportOptions {
 /** Name of the optional-content group the annotations are written into. */
 export const ANNOTATION_LAYER_NAME = 'Annotations';
 /** Its synthetic id in {@link PdfExportReport.layers} — no OCG in the source has it. */
-export const ANNOTATION_LAYER_ID = '__annotations__';
+const ANNOTATION_LAYER_ID = '__annotations__';
 
 export type LayerMode = 'vector' | 'hybrid' | 'raster';
 
@@ -576,7 +576,7 @@ export interface PdfLayerPass {
 }
 
 /** Split a layer into its passes, base first, then one per rule in rule order. */
-export function layerPasses(style: LayerStyle, items: readonly PlanItem[]): PdfLayerPass[] {
+function layerPasses(style: LayerStyle, items: readonly PlanItem[]): PdfLayerPass[] {
   const rules = layerRules(style);
   if (rules.length === 0) {
     return [{ ruleId: null, style, items: items.slice() }];
@@ -624,7 +624,7 @@ function combineModes(modes: readonly LayerMode[]): LayerMode {
  * without it a flat-coloured layer would go out as vectors and reappear in the
  * PDF spilling past the boundary it is cut to on screen.
  */
-export function classifyLayer(
+function classifyLayer(
   style: LayerStyle,
   items: readonly PlanItem[],
   clipped = false,
@@ -689,7 +689,7 @@ interface EmitOptions {
  * a 1,500-item layer down to a few hundred operators without ever reordering
  * the paint.
  */
-export function emitVectors(
+function emitVectors(
   items: readonly PlanItem[],
   style: LayerStyle,
   opts: EmitOptions,
@@ -993,7 +993,7 @@ const TEXT_MIDDLE = 0.32;
  * text matrix carries the counter-flip. Colours are **not** graded: the
  * renderer draws annotations after the post grade, and the file has to match.
  */
-export function emitAnnotations(
+function emitAnnotations(
   shapes: readonly AnnotShape[],
   opts: AnnotationEmitOptions,
 ): string[] {
@@ -1182,7 +1182,7 @@ function rectOps(x: number, y: number, w: number, h: number, radius: number): st
 /* ------------------------------------------------------------------ */
 
 /** Flat {@link PathData} → `m l c h` operators. Quadratics become cubics. */
-export function pathOps(data: PathData): string {
+function pathOps(data: PathData): string {
   const out: string[] = [];
   let i = 0;
   let cx = 0;
@@ -1313,7 +1313,7 @@ function isPlainAscii(s: string): boolean {
  * The result is still a Unicode string — `pdf-lib` measures it, and
  * {@link winAnsiHex} turns it into the bytes the content stream carries.
  */
-export function toWinAnsi(s: string): string {
+function toWinAnsi(s: string): string {
   let out = '';
   for (const ch of s) {
     const folded = foldAccents(ch);
@@ -1336,7 +1336,7 @@ export function toWinAnsi(s: string): string {
  * Hex rather than a literal `(…)`: the WinAnsi bytes above 0x7F have no
  * portable literal spelling, and a hex string needs no escaping at all.
  */
-export function winAnsiHex(s: string): string {
+function winAnsiHex(s: string): string {
   let out = '';
   for (const ch of s) {
     const byte = winAnsiByte(ch);
@@ -1447,7 +1447,7 @@ function dictOf(ctx: PDFContext, entries: Map<string, PDFRef>): PDFDict {
 }
 
 /** {@link BlendMode} → the PDF `/BM` name. */
-export function pdfBlend(mode: BlendMode): string {
+function pdfBlend(mode: BlendMode): string {
   switch (mode) {
     case 'multiply':
       return 'Multiply';
@@ -1501,7 +1501,7 @@ function readPixels(canvas: AnyCanvasLike): ImageData | null {
  * into the layer's own edge, which is visible everywhere a layer has a soft
  * boundary. Fully opaque rasters skip the soft mask; empty ones are dropped.
  */
-export function addAlphaImage(pdf: PDFDocument, canvas: AnyCanvasLike): PDFRef | null {
+function addAlphaImage(pdf: PDFDocument, canvas: AnyCanvasLike): PDFRef | null {
   const image = readPixels(canvas);
   if (!image) return null;
   const { width, height, data } = image;

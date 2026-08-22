@@ -8,7 +8,7 @@
  * {@link setTextureThumbProvider} with something backed by `generateTexture`.
  */
 
-import { importedLabel, importedThumbUrl, isCustomId } from '../assets/imported';
+import { importedThumbUrl, isCustomId } from '../assets/imported';
 import type { TextureId } from '../types';
 import { clamp } from './dom';
 
@@ -108,12 +108,6 @@ export function textureThumbUrl(id: TextureId, size = 48): string {
   const url = external ?? paint(id, size);
   cache.set(key, url);
   return url;
-}
-
-/** Display name for any texture id, built-in or imported. */
-export function textureLabel(id: TextureId): string {
-  if (isCustomId(id)) return importedLabel(id);
-  return TEXTURE_LABELS[id] ?? id;
 }
 
 function paint(id: TextureId, size: number): string {

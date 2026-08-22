@@ -51,7 +51,7 @@ import { defaultLabels, normalizeLabels } from './labels';
 export type { DeepPartial };
 export { createLabel, defaultLabels, labelBox, labelBoxExit, labelText, newLabelId } from './labels';
 
-export function defaultShadow(): ShadowStyle {
+function defaultShadow(): ShadowStyle {
   return { enabled: false, blur: 6, offsetX: 3, offsetY: 4, color: '#000000', opacity: 0.35 };
 }
 
@@ -78,7 +78,7 @@ export function resolvePattern(fill: FillStyle): PatternStyle {
   return fill.pattern ?? defaultPattern();
 }
 
-export function defaultFill(): FillStyle {
+function defaultFill(): FillStyle {
   return {
     mode: 'none',
     color: '#808080',
@@ -105,7 +105,7 @@ export function defaultStroke(): StrokeStyle {
   };
 }
 
-export function defaultEffects(): EffectStyle {
+function defaultEffects(): EffectStyle {
   return {
     feather: 0,
     innerShadow: defaultShadow(),
@@ -115,7 +115,7 @@ export function defaultEffects(): EffectStyle {
   };
 }
 
-export function defaultSymbols(): SymbolStyle {
+function defaultSymbols(): SymbolStyle {
   return {
     mode: 'none',
     spriteSet: 'mixed',
@@ -135,7 +135,7 @@ export function defaultSymbols(): SymbolStyle {
   };
 }
 
-export function defaultTextHalo(): TextHaloStyle {
+function defaultTextHalo(): TextHaloStyle {
   return { enabled: false, color: '#ffffff', width: 0.4, opacity: 0.9 };
 }
 
@@ -143,7 +143,7 @@ export function defaultTextHalo(): TextHaloStyle {
  * Labels default to "reproduce the PDF": visible, in the source colour, at the
  * authored size. A preset opts into an override colour or a halo.
  */
-export function defaultText(): TextStyle {
+function defaultText(): TextStyle {
   return {
     visible: true,
     mode: 'source',
@@ -170,7 +170,7 @@ export function defaultLayerStyle(): LayerStyle {
   };
 }
 
-export function defaultBackground(): BackgroundStyle {
+function defaultBackground(): BackgroundStyle {
   return {
     mode: 'color',
     color: '#ffffff',
@@ -184,7 +184,7 @@ export function defaultBackground(): BackgroundStyle {
   };
 }
 
-export function defaultPost(): PostStyle {
+function defaultPost(): PostStyle {
   return { exposure: 0, contrast: 0, saturation: 0, temperature: 0 };
 }
 
@@ -218,7 +218,7 @@ export function defaultClip(): ClipStyle {
 /* ------------------------------------------------------------------ */
 
 /** The page a set of annotation defaults is laid out for. */
-export const DEFAULT_ANNOTATION_PAGE: PageSize = { width: 3370, height: 2384, rotation: 0 };
+const DEFAULT_ANNOTATION_PAGE: PageSize = { width: 3370, height: 2384, rotation: 0 };
 
 /**
  * Plan scale used when the drawing does not say. 1:500 is the site-plan default
@@ -274,7 +274,7 @@ export function metresPerPoint(scale: PlanScale | number): number {
   return (Math.max(1e-6, denominator) * 25.4) / 72 / 1000;
 }
 
-export function defaultNorthArrow(page: PageSize = DEFAULT_ANNOTATION_PAGE): NorthArrowSettings {
+function defaultNorthArrow(page: PageSize = DEFAULT_ANNOTATION_PAGE): NorthArrowSettings {
   const size = Math.max(24, Math.min(page.width, page.height) * 0.075);
   return {
     enabled: false,
@@ -292,7 +292,7 @@ export function defaultNorthArrow(page: PageSize = DEFAULT_ANNOTATION_PAGE): Nor
   };
 }
 
-export function defaultScaleBar(page: PageSize = DEFAULT_ANNOTATION_PAGE): ScaleBarSettings {
+function defaultScaleBar(page: PageSize = DEFAULT_ANNOTATION_PAGE): ScaleBarSettings {
   return {
     enabled: false,
     x: page.width * 0.033,
@@ -308,7 +308,7 @@ export function defaultScaleBar(page: PageSize = DEFAULT_ANNOTATION_PAGE): Scale
   };
 }
 
-export function defaultLegendCard(): LegendCardStyle {
+function defaultLegendCard(): LegendCardStyle {
   return {
     enabled: true,
     color: '#ffffff',
@@ -418,7 +418,7 @@ export function resolveClipLayer(doc: PlanDocument, clip: ClipStyle): PlanLayer 
  * scatter, or — when the style leaves the paint alone — the PDF's own fills.
  * A layer that only strokes answers `false` and stays unclipped.
  */
-export function passPaintsArea(style: LayerStyle, items: readonly PlanItem[]): boolean {
+function passPaintsArea(style: LayerStyle, items: readonly PlanItem[]): boolean {
   if (style.fill.mode !== 'none') return true;
   if (style.symbols.mode !== 'none') return true;
   for (const item of items) {
@@ -463,7 +463,7 @@ export function clipTargetsPass(
 }
 
 /** Coerce an unknown `affectsLayers` to a legal {@link ClipTargets}. */
-export function normalizeClipTargets(raw: unknown): ClipTargets {
+function normalizeClipTargets(raw: unknown): ClipTargets {
   if (raw === 'all' || raw === 'fills') return raw;
   if (Array.isArray(raw)) {
     const out = raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
@@ -477,7 +477,7 @@ export function normalizeClipTargets(raw: unknown): ClipTargets {
  * Returns `undefined` for anything that is not an object, which is the
  * "no clip" state `Project.clip` documents.
  */
-export function normalizeClip(raw: unknown): ClipStyle | undefined {
+function normalizeClip(raw: unknown): ClipStyle | undefined {
   if (!isPlainObject(raw)) return undefined;
   const base = defaultClip();
   const merged = mergeStyle(base, raw as DeepPartial<ClipStyle>);
@@ -537,7 +537,7 @@ function clampInt(value: unknown, lo: number, hi: number, fallback: number): num
 }
 
 /** Most recent first, de-duplicated, capped. */
-export const MAX_RECENT_COLORS = 12;
+const MAX_RECENT_COLORS = 12;
 
 export function pushRecentColor(list: readonly string[] | undefined, color: string): string[] {
   const hex = color.trim().toLowerCase();
@@ -572,7 +572,7 @@ export function createProject(doc: PlanDocument, name = 'Untitled'): Project {
 }
 
 /** `layerId -> layer name`, the key an exported preset is re-matched by. */
-export function layerNameMap(doc: PlanDocument): Record<string, string> {
+function layerNameMap(doc: PlanDocument): Record<string, string> {
   const names: Record<string, string> = {};
   for (const layer of doc.layers) names[layer.id] = layer.name;
   return names;
@@ -702,7 +702,7 @@ const RGB_DIAGONAL = Math.sqrt(3);
  * "is this the same CAD pen?", which is all {@link RuleMatch} asks. Returns 1
  * (never matches) when either colour is missing or malformed.
  */
-export function colorDistance(a: string | null | undefined, b: string | null | undefined): number {
+function colorDistance(a: string | null | undefined, b: string | null | undefined): number {
   if (!a || !b) return 1;
   const x = rgb01(a);
   const y = rgb01(b);
@@ -726,7 +726,7 @@ function nearAny(color: string | null, list: readonly string[], tolerance: numbe
  * circle radius for circle-like items, half the longest bbox side otherwise (so
  * a size window is still meaningful for hatch segments and polygons).
  */
-export function itemRadius(item: PlanItem): number {
+function itemRadius(item: PlanItem): number {
   if (item.circle) return item.circle.r;
   return Math.max(item.bbox.w, item.bbox.h) / 2;
 }
@@ -778,7 +778,7 @@ export function ruleLayerStyle(base: LayerStyle, rule: LayerRule): LayerStyle {
 let ruleSeq = 0;
 
 /** A fresh rule id. Unique per session; ids only have to be unique per layer. */
-export function newRuleId(): string {
+function newRuleId(): string {
   ruleSeq += 1;
   return `r${Date.now().toString(36)}${ruleSeq.toString(36)}`;
 }
@@ -813,7 +813,7 @@ export function patchRuleStyle(rule: LayerRule, patch: DeepPartial<LayerStyle>):
  * structurally cloned so editing one project can never write through into a
  * preset object.
  */
-export function normalizeRules(raw: unknown): LayerRule[] {
+function normalizeRules(raw: unknown): LayerRule[] {
   if (!Array.isArray(raw)) return [];
   const out: LayerRule[] = [];
   const seen = new Set<string>();
@@ -865,7 +865,7 @@ function clone<T>(value: T): T {
 }
 
 /** Coerce an unknown `fillOverride` to a legal value. */
-export function normalizeFillOverride(raw: unknown): FillOverride {
+function normalizeFillOverride(raw: unknown): FillOverride {
   return raw === 'closed' || raw === 'all' ? raw : 'source';
 }
 
@@ -1161,8 +1161,8 @@ const BUILTIN_TEXTURES = new Set<string>(BUILTIN_TEXTURE_IDS);
 const BUILTIN_SPRITE_SETS = new Set<string>(BUILTIN_SPRITE_SET_IDS);
 
 /** Where an unknown texture / sprite-set id lands. */
-export const FALLBACK_TEXTURE: TextureId = 'sage';
-export const FALLBACK_SPRITE_SET: SpriteSetId = 'broadleaf';
+const FALLBACK_TEXTURE: TextureId = 'sage';
+const FALLBACK_SPRITE_SET: SpriteSetId = 'broadleaf';
 
 /**
  * Reduce an untrusted texture id to something the renderer can resolve.

@@ -51,21 +51,20 @@ export const INSUNITS = { millimeters: 4, meters: 6 } as const;
  * arbitrary width here — anything else is rejected or snapped by the reader, so
  * {@link snapLineweight} does the snapping up front.
  */
-export const LINEWEIGHTS: readonly number[] = [
+const LINEWEIGHTS: readonly number[] = [
   0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200,
   211,
 ];
 
-/** `370` sentinel values. */
-export const LW_BYLAYER = -1;
-export const LW_BYBLOCK = -2;
+/** `370` sentinel values (`BYBLOCK` is -2; the writer never emits it). */
+const LW_BYLAYER = -1;
 export const LW_DEFAULT = -3;
 
 /**
  * The AutoCAD Color Index palette, `0xRRGGBB` per index (0..255).
  * Index 0 is `BYBLOCK` and 256 is `BYLAYER`; both are placeholders here.
  */
-export const ACI_PALETTE: readonly number[] = [
+const ACI_PALETTE: readonly number[] = [
   0x000000, 0xff0000, 0xffff00, 0x00ff00, 0x00ffff, 0x0000ff, 0xff00ff, 0xffffff,
   0x414141, 0x808080, 0xff0000, 0xffaaaa, 0xbd0000, 0xbd7e7e, 0x810000, 0x815656,
   0x680000, 0x684545, 0x4f0000, 0x4f3535, 0xff3f00, 0xffbfaa, 0xbd2e00, 0xbd8d7e,
@@ -114,10 +113,6 @@ export function parseHexColor(hex: string | null | undefined): number | null {
   return Number.parseInt(v, 16);
 }
 
-/** `0xRRGGBB` → `#rrggbb`. */
-export function hexString(rgb: number): string {
-  return `#${(rgb & 0xffffff).toString(16).padStart(6, '0')}`;
-}
 
 /**
  * Nearest AutoCAD Color Index for a 24-bit colour.
@@ -154,7 +149,7 @@ export function nearestAci(rgb: number): number {
  * The low byte is the alpha, and `0x02000000` marks the value as literal rather
  * than "by block" / "by layer".
  */
-export function transparencyValue(opacity: number): number {
+function transparencyValue(opacity: number): number {
   const a = Math.round(Math.max(0, Math.min(1, opacity)) * 255);
   return 0x02000000 | a;
 }

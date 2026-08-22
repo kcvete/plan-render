@@ -21,9 +21,8 @@
  */
 
 import type { EffectStyle, ShadowStyle } from '../types';
-import { type AnyCanvas, type Ctx2D, CanvasPool, get2d, resetCtx } from './canvas';
+import { type AnyCanvas, CanvasPool, get2d, resetCtx } from './canvas';
 import { type BlurBackend, MIN_SIGMA } from './blur';
-import { rgba } from './color';
 import { noisePattern } from './grain';
 
 export interface EffectContext {
@@ -234,27 +233,5 @@ function withDropShadow(
 
   pool.release(offset);
   pool.release(blurred);
-  return out;
-}
-
-/** Convenience for callers that want a tinted, blurred blob of an arbitrary mask. */
-export function blurredTint(
-  pool: CanvasPool,
-  blur: BlurBackend,
-  src: AnyCanvas,
-  w: number,
-  h: number,
-  sigma: number,
-  color: string,
-  alpha: number,
-): AnyCanvas {
-  const out = pool.acquire(w, h);
-  const ctx: Ctx2D = get2d(out);
-  blur.blurInto(ctx, src, w, h, Math.max(sigma, MIN_SIGMA));
-  resetCtx(ctx);
-  ctx.globalCompositeOperation = 'source-in';
-  ctx.fillStyle = rgba(color, alpha);
-  ctx.fillRect(0, 0, w, h);
-  resetCtx(ctx);
   return out;
 }

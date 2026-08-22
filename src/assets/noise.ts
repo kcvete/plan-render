@@ -268,11 +268,6 @@ export function warpedWorley2(
   return worley2(u + wx * strength, v + wy * strength, opts.period, opts.seed, opts.jitter ?? 1);
 }
 
-/** Per-pixel white noise in `[0, 1)` — pixel-space, so grain size is resolution independent. */
-export function whiteNoise(x: number, y: number, seed: number): number {
-  return toUnit(hash2i(x, y, seed));
-}
-
 /** `smoothstep`, clamped. */
 export function smoothstep(edge0: number, edge1: number, x: number): number {
   if (edge0 === edge1) return x < edge0 ? 0 : 1;
