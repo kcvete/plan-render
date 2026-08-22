@@ -88,6 +88,20 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
 
   /* --- sizing --------------------------------------------------------- */
 
+  /**
+   * Device pixels per CSS pixel of the *current* canvas bitmap.
+   *
+   * Deliberately a stored value rather than `canvas.width / stage.clientWidth`
+   * recomputed per frame. `stage.clientWidth` is an integer that flaps by a
+   * pixel whenever the panel's scrollbar appears or its content rounds
+   * differently, and `resize()` correctly ignores such a flap (the rounded
+   * bitmap size is unchanged) — but a live ratio would still shift `dpi` by
+   * ~0.1%, which is enough to change `geom.scale` and miss *every* buffered
+   * layer's entry in the renderer's per-layer raster cache. Two alternating
+   * stage widths then re-rasterised the whole frame on every other render.
+   */
+  let canvasDpr = Math.min(window.devicePixelRatio || 1, 2);
+
   function resize(): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(stage.clientWidth * dpr));
@@ -95,6 +109,7 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
+      canvasDpr = dpr;
       canvas.style.width = `${stage.clientWidth}px`;
       canvas.style.height = `${stage.clientHeight}px`;
       invalidate({ preview: true, immediate: true });
@@ -170,7 +185,7 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
   function request(preview: boolean): RenderRequest | null {
     const doc = store.doc;
     if (!doc || canvas.width === 0) return null;
-    const dpr = canvas.width / Math.max(1, stage.clientWidth);
+    const dpr = canvasDpr;
     const { scale, tx, ty } = store.get().view;
     const pxPerPt = scale * dpr;
     if (!(pxPerPt > 0)) return null;

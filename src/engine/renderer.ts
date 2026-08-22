@@ -584,28 +584,35 @@ export class PlanRenderer implements Renderer {
       }
       const rulesKey = rulesMatchKey(rules);
       const split = this.splitFor(layerId, items, rules, rulesKey);
-      passes.push({
-        layerId,
-        ruleId: null,
-        key: layerId,
-        rulesKey,
-        // The base pass must not re-split: strip the rules it was split by.
-        style: { ...style, rules: [] },
-        items: split.base,
-      });
+      // An empty pass paints nothing but still costs a buffer allocation, an
+      // effects run and a full-viewport composite every frame — and splitting a
+      // layer by colour routinely leaves one. Drop them.
+      if (split.base.length > 0) {
+        passes.push({
+          layerId,
+          ruleId: null,
+          key: layerId,
+          rulesKey,
+          // The base pass must not re-split: strip the rules it was split by.
+          style: { ...style, rules: [] },
+          items: split.base,
+        });
+      }
       for (const rule of rules) {
         const ruleStyle = ruleLayerStyle(style, rule);
         // A rule can mute itself the same way a layer can — the items it
         // claimed stay claimed, so muting a rule hides them rather than
         // dropping them back into the base pass.
         if (!ruleStyle.visible || ruleStyle.opacity <= 0) continue;
+        const ruleItems = split.byRule.get(rule.id) ?? [];
+        if (ruleItems.length === 0) continue;
         passes.push({
           layerId,
           ruleId: rule.id,
           key: `${layerId}|#${rule.id}`,
           rulesKey,
           style: ruleStyle,
-          items: split.byRule.get(rule.id) ?? [],
+          items: ruleItems,
         });
       }
     }

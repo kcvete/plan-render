@@ -136,3 +136,62 @@ Not done, and why:
 
 Tooling: `scripts/perf.ts` (this methodology), `window.planRender.profile`,
 `.profileSync`, `.clearCaches()`.
+
+## After the five-branch merge (2026-08-22)
+
+Same script and machine. Two methodology fixes went in with this measurement, so
+the numbers below are not comparable to a run of the *old* `scripts/perf.ts`:
+
+- The warm-frame sample now waits for the panel re-layout **and** takes two
+  warm-up renders before measuring. Applying a preset rebuilds the inspector
+  (much bigger now: colour sub-rule cards, a Text section), and an interactive
+  render is allowed to paint with a stale texture/sprite resolution and repaint
+  when the exact one lands. The old three-sample window landed squarely on both
+  transients and reported 76 ms for what is a 25 ms steady-state frame.
+- `src/ui/viewport.ts` no longer recomputes the device-pixel ratio per frame as
+  `canvas.width / stage.clientWidth`. `stage.clientWidth` is an integer that
+  flaps by a pixel as the panel's content settles; `resize()` correctly ignores
+  such a flap, but the live ratio still moved `dpi` by ~0.1%, which changed
+  `geom.scale` and missed **every** buffered layer's raster-cache entry. Two
+  alternating stage widths re-rasterised the whole frame on every other render:
+  a measured 102 ms warm frame, against 22 ms before the merge. The ratio is now
+  pinned to whatever `resize()` last used for the canvas bitmap.
+
+| metric (GPU @1×) | pre-merge `1110997` | after the merge |
+| --- | --- | --- |
+| full frame, same view, caches warm | 18–20 ms | **25–28 ms** (+40%) |
+| full frame, cold (caches cleared) | 79–81 ms | **111–113 ms** (+38%) |
+| slider drag: frames / worst stall | 12 / 29–31 ms | 12–13 / **74–79 ms** |
+| pan (20 moves): wall / worst stall | 765–830 ms / 33–42 ms | 773–849 ms / 71–74 ms |
+| zoom (10 ticks): wall / crisp after / settle | 562–583 / 173–180 / ~25 ms | 566–583 / 193–206 / **1.0–1.1 s** |
+
+**The warm frame is 40% slower — over the 25% budget — and that is not a bug.**
+Two merged features buy it:
+
+- The Moody preset now paints **19 passes, not 11**. Agent 1's colour sub-rules
+  split `skica hatchi` into four materials, `skica` into three and `vodotoki`
+  and `Ceste_obm_Buffer` into two each. Nine of the 19 are buffered, so each is
+  a full-viewport `drawImage` per frame even on a cache hit, and four of the new
+  ones are direct passes whose geometry is replayed every frame.
+- `vegetacija` plants **~1,090 sprites, not 292**: agent 2's `minCircularity`
+  0.58 picks up the 798 hand-drawn crowns the core's 0.9 flag misses. That layer
+  has no effects, so it is direct and repaints every frame (2–3 ms).
+
+What was already clawed back while integrating: the dpr pin above (102 → ~28 ms),
+skipping passes that ended up with zero items (`passesFor`), dropping a
+`sh-meadow` rule that bought one buffered pass for a single 2 pt item, and
+taking `sh-sage` off `multiply` (a blended pass costs a separate full-viewport
+blend and, over 214 small discs, looked identical).
+
+The zoom settle (25 ms → ~1.05 s) is the remaining soft spot: a new zoom bucket
+now has to synthesise sprites for **two** consumers at different sizes
+(`vegetacija` at radius ≈ 48 pt, the `sh-forest` scatter at 22 pt) instead of
+one. The gesture itself is unaffected — it still runs at input rate and the
+crisp frame still lands ~200 ms after the wheel stops; it is the quiet
+exact-resolution repaint behind it that arrives a second later.
+
+Next lever, if the warm frame needs to come back down: let the raster cache
+serve *unbuffered* passes too. It would take `12R` (312 contour polylines,
+5–8 ms) and `15R` (the 1,090 sprites) off the per-frame path, but only for
+passes whose items all paint `source-over` — buffering changes the result for
+anything else.

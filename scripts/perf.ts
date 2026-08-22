@@ -113,6 +113,19 @@ async function main(): Promise<void> {
 
   /* --- full-quality frame ------------------------------------------ */
   await page.evaluate(() => window.planRender.applyPreset('moody'));
+  // Settle before measuring the *warm* frame, twice over.
+  //
+  // Applying a preset rebuilds the inspector, and until that lands the stage can
+  // still change width, which resizes the canvas and correctly invalidates every
+  // buffered layer's raster. Separately, an interactive render is allowed to
+  // paint with a stale texture/sprite resolution and repaint when the exact one
+  // arrives from the asset worker — so the first render or two after a preset
+  // change legitimately re-rasterise. Sampling through either reports a cold
+  // frame under a warm-frame label; the number this line protects is
+  // "same view, same style, caches warm".
+  await idle(page);
+  for (let i = 0; i < 2; i++) await page.evaluate(() => window.planRender.render());
+  await idle(page);
   const frames: number[] = [];
   let profile: Profile | null = null;
   for (let i = 0; i < 3; i++) frames.push(await page.evaluate(() => window.planRender.render()));

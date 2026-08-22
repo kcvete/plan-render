@@ -173,24 +173,6 @@ export const moody: Preset = {
           },
         },
         {
-          id: 'sh-meadow',
-          name: 'Pale green areas',
-          match: { kind: 'fill', fillColor: ['#afd9aa'] },
-          style: {
-            fill: {
-              mode: 'texture',
-              textureId: 'meadow',
-              color: '#b8c4a0',
-              tint: 0.45,
-              scale: 0.3,
-              rotation: 24,
-              opacity: 0.3,
-              blend: 'multiply',
-            },
-            effects: { feather: 3.2, grain: 0.1, grainScale: 0.8 },
-          },
-        },
-        {
           id: 'sh-forest',
           name: 'Tree belts (dark green)',
           // The 17 merged `#436426` polygons are the perimeter forest; the 78
@@ -254,7 +236,10 @@ export const moody: Preset = {
               tint: 0.5,
               scale: 0.32,
               opacity: 0.32,
-              blend: 'multiply',
+              // 'normal', not 'multiply': a blended pass costs a separate
+              // full-viewport blend every frame, and over 214 small discs the
+              // two are visually indistinguishable at 32% fill opacity.
+              blend: 'normal',
             },
             // Most of these are the *filled* half of a tree (the sprite is
             // planted from `vegetacija`); feathering melts the leftover disc
