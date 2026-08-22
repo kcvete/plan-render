@@ -14,16 +14,21 @@
     "screenshot": "tsx scripts/screenshot.ts",
     "preview-assets": "tsx scripts/preview-assets.ts",
     "ui-preview": "tsx scripts/ui-preview.ts",
-    "test:engine": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/engine-test.ts"
+    "test:engine": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/engine-test.ts",
+    "dxf": "tsx scripts/dxf-export.ts",
+    "dxf-check": "tsx scripts/dxf-check.ts"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
+    "dxf": "^5.3.1",
+    "dxf-parser": "^1.1.2",
     "playwright": "^1.62.1",
     "tsx": "^4.23.12",
     "typescript": "^5.9.2",
     "vite": "^6.2.0"
   },
   "dependencies": {
+    "fflate": "^0.8.3",
     "pdfjs-dist": "^5.4.149"
   },
   "imports": {
