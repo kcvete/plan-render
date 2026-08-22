@@ -10,7 +10,7 @@
  * hands the browser a drag image we did not ask for.
  */
 
-import { styleFor } from '../core/project';
+import { layerRules, resolveFillOverride, styleFor } from '../core/project';
 import type { PlanLayer } from '../types';
 import { clear, el, icon, on } from './dom';
 import type { Store } from './store';
@@ -190,6 +190,13 @@ export function createLayerList(store: Store): LayerList {
       if (!style) continue;
       if (style.symbols.mode === 'trees') row.badges.appendChild(dot('trees', '#7fb069'));
       if (style.fill.mode === 'texture') row.badges.appendChild(dot('texture', '#c9a86a'));
+      const rules = layerRules(style);
+      if (rules.length > 0) {
+        row.badges.appendChild(dot(`${rules.length} colour rules`, '#c07fb0'));
+      }
+      if (resolveFillOverride(style) !== 'source') {
+        row.badges.appendChild(dot('fill override', '#d2705c'));
+      }
       if (style.effects.dropShadow.enabled || style.effects.innerShadow.enabled) {
         row.badges.appendChild(dot('shadow', '#6f8fb0'));
       }

@@ -25,9 +25,17 @@
  */
 
 import { LruCache } from '../core/lru';
-import { paintOrder, styleFor } from '../core/project';
+import {
+  firstMatchingRule,
+  layerRules,
+  paintOrder,
+  resolveFillOverride,
+  ruleLayerStyle,
+  styleFor,
+} from '../core/project';
 import type {
   CreateRenderer,
+  LayerRule,
   LayerStyle,
   PlanDocument,
   PlanItem,
@@ -66,6 +74,7 @@ import {
   type LayerBatches,
   buildLayerBatches,
   computeClosedFlags,
+  computeLooseClosedFlags,
   paintLayerBatches,
 } from './layerPaint';
 import { applyPost } from './post';
@@ -101,8 +110,39 @@ const SYMBOL_PLAN_ENTRIES = 16;
 /* Per-render preparation                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * One paint pass: a layer, or one of its colour sub-rules.
+ *
+ * A layer with no `rules` is exactly one pass, which is the old behaviour. With
+ * rules it becomes the base pass (everything no rule claimed) followed by one
+ * pass per rule, **in rule order** — so a rule's material sits on top of the
+ * layer's own. Each pass carries a full {@link LayerStyle}, so textures,
+ * effects, blends and symbols all apply per rule rather than per layer.
+ */
+export interface LayerPass {
+  layerId: string;
+  /** `null` for the base pass, otherwise {@link LayerRule.id}. */
+  ruleId: string | null;
+  /** Cache key: `layerId` for the base pass, `layerId|#ruleId` for a rule. */
+  key: string;
+  /**
+   * Identity of the layer's rule *matches*. The item split depends on these but
+   * not on the rules' styles, and a rule's own `style` no longer carries them —
+   * so caches keyed by `key` need this to notice a re-matched rule.
+   */
+  rulesKey: string;
+  style: LayerStyle;
+  items: readonly PlanItem[];
+}
+
 export interface LayerPrep {
   layerId: string;
+  /** `null` for a layer's base pass; see {@link LayerPass}. */
+  ruleId: string | null;
+  /** Per-pass cache key (`layerId`, or `layerId|#ruleId`). */
+  key: string;
+  /** See {@link LayerPass.rulesKey}. */
+  rulesKey: string;
   style: LayerStyle;
   items: readonly PlanItem[];
   /** Fill texture, already tinted by `fill.tint`. */
@@ -111,7 +151,7 @@ export interface LayerPrep {
   tilePt: number;
   symbols: SymbolPlan;
   sprites: readonly TreeSprite[];
-  /** Stable per-layer seed for grain. */
+  /** Stable per-pass seed for grain. */
   seed: number;
 }
 
@@ -177,6 +217,33 @@ function layerBlend(style: LayerStyle): GlobalCompositeOperation {
   return blendToComposite(blend);
 }
 
+/** A layer's items partitioned by the first rule that claims each. */
+interface RuleSplit {
+  /** Items no rule claimed — painted by the base layer style. */
+  base: PlanItem[];
+  /** `ruleId` → the items that rule claimed, in paint order. */
+  byRule: Map<string, PlanItem[]>;
+}
+
+/** Identity of a rule list's *matching*, ignoring the styles. */
+function rulesMatchKey(rules: readonly LayerRule[]): string {
+  if (rules.length === 0) return '';
+  return JSON.stringify(rules.map((r) => [r.id, r.match]));
+}
+
+/** First matching rule wins; everything else falls through to the base pass. */
+function splitItemsByRule(items: readonly PlanItem[], rules: readonly LayerRule[]): RuleSplit {
+  const byRule = new Map<string, PlanItem[]>();
+  for (const rule of rules) byRule.set(rule.id, []);
+  const base: PlanItem[] = [];
+  for (const item of items) {
+    const rule = firstMatchingRule(item, rules);
+    if (rule) byRule.get(rule.id)?.push(item);
+    else base.push(item);
+  }
+  return { base, byRule };
+}
+
 /* ------------------------------------------------------------------ */
 /* Renderer                                                            */
 /* ------------------------------------------------------------------ */
@@ -186,10 +253,25 @@ export class PlanRenderer implements Renderer {
 
   private readonly itemsByLayer = new Map<string, PlanItem[]>();
   private readonly closedFlags: Uint8Array;
+  /**
+   * `closedFlags` recomputed with the 2 pt gap tolerance `fillOverride:
+   * 'closed'` wants. Built on first use — most projects never ask for it, and
+   * it is a second full pass over 48k path buffers.
+   */
+  private looseFlags: Uint8Array | null = null;
   private readonly pool = new CanvasPool();
   private readonly blur: BlurBackend;
-  /** `layerId|JSON(symbols)` → plan. Circle selection is style-dependent. */
+  /** `passKey|JSON(symbols)` → plan. Circle selection is style-dependent. */
   private readonly symbolPlanCache = new LruCache<SymbolPlan>({ maxCost: SYMBOL_PLAN_ENTRIES });
+  /**
+   * `layerId|JSON(matches)` → the layer's items split by rule. Matching is a
+   * scan of up to 44k items against every rule, and `paddingPt` + `prepare`
+   * both ask for it, so it is memoised on the matches alone (rule *styles*
+   * change constantly while a slider is dragged; the split does not).
+   */
+  private readonly splitCache = new Map<string, { key: string; split: RuleSplit }>();
+  /** Single-entry memo of {@link passesFor}, keyed by project identity. */
+  private passMemo: { project: Project; passes: LayerPass[] } | null = null;
   /**
    * `size|colour|amount` → tinted texture. Bounded, and evicted bitmaps are
    * closed rather than left to the GC — but only once no render or export is
@@ -205,7 +287,7 @@ export class PlanRenderer implements Renderer {
   private jobs = 0;
   private pendingClose: Promise<ImageBitmap>[] = [];
   /**
-   * Batched `Path2D` geometry per layer. The build is pure JS over up to 44k
+   * Batched `Path2D` geometry per pass. The build is pure JS over up to 44k
    * items (~40 ms) and depends only on style + hairline width, not on the view,
    * so it survives pans, zooms (for stroke-less layers) and edits to *other*
    * layers.
@@ -355,6 +437,8 @@ export class PlanRenderer implements Renderer {
     this.flushClose();
     this.itemsByLayer.clear();
     this.batchCache.clear();
+    this.splitCache.clear();
+    this.passMemo = null;
     this.rasterCache.clear();
     this.rasterCacheBytes = 0;
   }
@@ -365,6 +449,8 @@ export class PlanRenderer implements Renderer {
     this.rasterCache.clear();
     this.rasterCacheBytes = 0;
     this.batchCache.clear();
+    this.splitCache.clear();
+    this.passMemo = null;
   }
 
   /* ---------------- internals ---------------- */
@@ -386,16 +472,72 @@ export class PlanRenderer implements Renderer {
     };
   }
 
-  /** Page-pt margin a tile must render beyond its own rectangle. */
-  paddingPt(project: Project, preview: boolean): number {
-    let pad = 0;
+  /**
+   * The paint passes for a project, back to front — the single place layers and
+   * their colour sub-rules are expanded. Memoised on project identity, since
+   * `paddingPt` and `prepare` both walk it for the same frame and the store
+   * hands out a fresh `Project` object per edit.
+   */
+  passesFor(project: Project): LayerPass[] {
+    if (this.passMemo && this.passMemo.project === project) return this.passMemo.passes;
+    const passes: LayerPass[] = [];
     for (const layerId of paintOrder(this.doc, project)) {
       const style = styleFor(project, layerId);
       if (!style.visible || style.opacity <= 0) continue;
+      const items = this.itemsFor(layerId);
+      const rules = layerRules(style);
+      if (rules.length === 0) {
+        passes.push({ layerId, ruleId: null, key: layerId, rulesKey: '', style, items });
+        continue;
+      }
+      const rulesKey = rulesMatchKey(rules);
+      const split = this.splitFor(layerId, items, rules, rulesKey);
+      passes.push({
+        layerId,
+        ruleId: null,
+        key: layerId,
+        rulesKey,
+        // The base pass must not re-split: strip the rules it was split by.
+        style: { ...style, rules: [] },
+        items: split.base,
+      });
+      for (const rule of rules) {
+        passes.push({
+          layerId,
+          ruleId: rule.id,
+          key: `${layerId}|#${rule.id}`,
+          rulesKey,
+          style: ruleLayerStyle(style, rule),
+          items: split.byRule.get(rule.id) ?? [],
+        });
+      }
+    }
+    this.passMemo = { project, passes };
+    return passes;
+  }
+
+  private splitFor(
+    layerId: string,
+    items: readonly PlanItem[],
+    rules: readonly LayerRule[],
+    rulesKey: string,
+  ): RuleSplit {
+    const cached = this.splitCache.get(layerId);
+    if (cached && cached.key === rulesKey) return cached.split;
+    const split = splitItemsByRule(items, rules);
+    this.splitCache.set(layerId, { key: rulesKey, split });
+    return split;
+  }
+
+  /** Page-pt margin a tile must render beyond its own rectangle. */
+  paddingPt(project: Project, preview: boolean): number {
+    let pad = 0;
+    for (const pass of this.passesFor(project)) {
+      const style = pass.style;
       if (!preview) pad = Math.max(pad, effectPaddingPt(style.effects));
       else pad = Math.max(pad, shadowReachPt(style.effects.dropShadow));
       if (style.symbols.mode === 'trees') {
-        const plan = this.symbolPlan(layerId, style);
+        const plan = this.symbolPlan(pass);
         const reach =
           plan.maxRadius * style.symbols.scale * (1 + style.symbols.scaleJitter) * 1.2 +
           shadowReachPt(style.symbols.shadow);
@@ -405,15 +547,22 @@ export class PlanRenderer implements Renderer {
     return Math.min(MAX_PAD_PT, pad);
   }
 
-  private symbolPlan(layerId: string, style: LayerStyle): SymbolPlan {
-    if (style.symbols.mode !== 'trees') return EMPTY_SYMBOL_PLAN;
-    const key = `${layerId}|${JSON.stringify(style.symbols)}`;
+  private symbolPlan(pass: LayerPass): SymbolPlan {
+    const symbols = pass.style.symbols;
+    if (symbols.mode !== 'trees') return EMPTY_SYMBOL_PLAN;
+    const key = `${pass.key}|${pass.rulesKey}|${JSON.stringify(symbols)}`;
     let plan = this.symbolPlanCache.get(key);
     if (!plan) {
-      plan = planSymbols(this.itemsFor(layerId), style.symbols);
+      plan = planSymbols(pass.items, symbols);
       this.symbolPlanCache.set(key, plan);
     }
     return plan;
+  }
+
+  /** Closed flags at the 2 pt tolerance `fillOverride: 'closed'` uses. */
+  private get looseClosedFlags(): Uint8Array {
+    this.looseFlags ??= computeLooseClosedFlags(this.doc.items);
+    return this.looseFlags;
   }
 
   async prepare(
@@ -424,17 +573,17 @@ export class PlanRenderer implements Renderer {
   ): Promise<Prepared> {
     const layers: LayerPrep[] = [];
     const exactPending: Promise<unknown>[] = [];
-    for (const layerId of paintOrder(this.doc, project)) {
-      const style = styleFor(project, layerId);
-      if (!style.visible || style.opacity <= 0) continue;
-      const items = this.itemsFor(layerId);
-      const plan = this.symbolPlan(layerId, style);
+    for (const pass of this.passesFor(project)) {
+      const style = pass.style;
+      const items = pass.items;
+      const plan = this.symbolPlan(pass);
       if (items.length === 0 && plan.placements.length === 0) continue;
 
       let texture: ImageBitmap | null = null;
       if (style.fill.mode === 'texture') {
         const size = textureSizeFor(scale, style.fill.scale);
-        const seed = hashString(layerId) ^ 0x51ed;
+        // Seeded per pass, so two rules on one layer get different mottling.
+        const seed = hashString(pass.key) ^ 0x51ed;
         // While interacting, any already-generated resolution of this texture
         // will do — synthesising a new 2048² tile per zoom bucket takes
         // hundreds of ms. The exact size is requested in the background and the
@@ -471,14 +620,17 @@ export class PlanRenderer implements Renderer {
       }
 
       layers.push({
-        layerId,
+        layerId: pass.layerId,
+        ruleId: pass.ruleId,
+        key: pass.key,
+        rulesKey: pass.rulesKey,
         style,
         items,
         texture,
         tilePt: TEXTURE_TILE_PT * Math.max(0.05, style.fill.scale),
         symbols: plan,
         sprites,
-        seed: hashString(layerId),
+        seed: hashString(pass.key),
       });
     }
 
@@ -620,7 +772,7 @@ export class PlanRenderer implements Renderer {
       throwIfAborted(signal);
       const style = prep.style;
       const buffered = hasEffects(style.effects, prepared.preview) || style.opacity < 1;
-      const entry = { layerId: prep.layerId, buffered, paintMs: 0, effectsMs: 0, compositeMs: 0 };
+      const entry = { layerId: prep.key, buffered, paintMs: 0, effectsMs: 0, compositeMs: 0 };
       profile.layers.push(entry);
       const t0 = now();
 
@@ -636,11 +788,11 @@ export class PlanRenderer implements Renderer {
       // sprites and symbol plan (all derived from it + scale); `seed` is fixed
       // per layer; the geometry fields pin the view and the tile origin.
       const cacheKey =
-        `${prep.layerId}|${JSON.stringify(style)}|${geom.scale}|${geom.width}x${geom.height}|` +
+        `${prep.key}|${prep.rulesKey}|${JSON.stringify(style)}|${geom.scale}|${geom.width}x${geom.height}|` +
         `${geom.viewportX},${geom.viewportY}|${geom.originX},${geom.originY}|${prepared.preview ? 1 : 0}|` +
         `${prep.texture ? prep.texture.width : 0}|${prep.sprites[0] ? prep.sprites[0].canopy.width : 0}`;
       const caching = useCache && this.layerCache;
-      const cached = caching ? this.rasterCache.get(prep.layerId) : undefined;
+      const cached = caching ? this.rasterCache.get(prep.key) : undefined;
       let composited: AnyCanvas;
       let buffer: AnyCanvas | null = null;
       let t2: number;
@@ -676,7 +828,7 @@ export class PlanRenderer implements Renderer {
 
       if (buffer) {
         if (composited !== buffer) this.pool.release(buffer);
-        if (caching) this.storeRaster(prep.layerId, cacheKey, composited, geom.width * geom.height * 4);
+        if (caching) this.storeRaster(prep.key, cacheKey, composited, geom.width * geom.height * 4);
         else this.pool.release(composited);
       }
     }
@@ -696,11 +848,11 @@ export class PlanRenderer implements Renderer {
     this.lastProfile = profile;
   }
 
-  /** Keep `canvas` as the cached raster for `layerId`, or release it if it does not fit. */
-  private storeRaster(layerId: string, key: string, canvas: AnyCanvas, bytes: number): void {
-    const previous = this.rasterCache.get(layerId);
+  /** Keep `canvas` as the cached raster for one pass, or release it if it does not fit. */
+  private storeRaster(passKey: string, key: string, canvas: AnyCanvas, bytes: number): void {
+    const previous = this.rasterCache.get(passKey);
     if (previous) {
-      this.rasterCache.delete(layerId);
+      this.rasterCache.delete(passKey);
       this.rasterCacheBytes -= previous.bytes;
       this.pool.release(previous.canvas);
     }
@@ -708,7 +860,7 @@ export class PlanRenderer implements Renderer {
       this.pool.release(canvas);
       return;
     }
-    this.rasterCache.set(layerId, { key, canvas, bytes });
+    this.rasterCache.set(passKey, { key, canvas, bytes });
     this.rasterCacheBytes += bytes;
   }
 
@@ -717,18 +869,23 @@ export class PlanRenderer implements Renderer {
     const style = prep.style;
     // The hairline (1/scale) only reaches the batches through stroke widths.
     const hairlineKey = style.stroke.enabled ? scale : 0;
+    const override = resolveFillOverride(style);
+    // `rulesKey` is what tells this cache that the pass's *items* changed —
+    // a re-matched rule keeps its id, so `prep.key` alone would go stale.
     const key =
-      `${JSON.stringify(style.fill)}|${JSON.stringify(style.stroke)}|` +
-      `${JSON.stringify(style.symbols)}|${hairlineKey}|${usePattern ? 1 : 0}`;
-    const cached = this.batchCache.get(prep.layerId);
+      `${prep.rulesKey}|${JSON.stringify(style.fill)}|${JSON.stringify(style.stroke)}|` +
+      `${JSON.stringify(style.symbols)}|${override}|${hairlineKey}|${usePattern ? 1 : 0}`;
+    const cached = this.batchCache.get(prep.key);
     if (cached && cached.key === key) return cached.built;
     const built = buildLayerBatches(prep.items, style, {
       scale,
       skip: prep.symbols.skip,
       closedFlags: this.closedFlags,
+      // Only built when a style actually asks for it.
+      looseClosedFlags: override === 'closed' ? this.looseClosedFlags : undefined,
       usePattern,
     });
-    this.batchCache.set(prep.layerId, { key, built });
+    this.batchCache.set(prep.key, { key, built });
     return built;
   }
 
