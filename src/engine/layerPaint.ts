@@ -380,10 +380,19 @@ function paintText(ctx: Ctx2D, items: readonly PlanItem[], style: LayerStyle, sc
 
     const kx = (sizeScale * squeeze) / EM;
     const ky = sizeScale / EM;
-    const a = m[0] * kx;
-    const b = m[1] * kx;
-    const c = m[2] * ky;
-    const d = m[3] * ky;
+    let a = m[0] * kx;
+    let b = m[1] * kx;
+    let c = m[2] * ky;
+    let d = m[3] * ky;
+    if (text.upright) {
+      // Keep the run's size and handedness, drop its rotation/skew. The
+      // baseline origin (m[4], m[5]) is untouched, so the label stays put.
+      const flip = m[0] * m[3] - m[1] * m[2] < 0 ? -1 : 1;
+      a = Math.hypot(m[0], m[1]) * kx;
+      b = 0;
+      c = 0;
+      d = Math.hypot(m[2], m[3]) * ky * flip;
+    }
     if (!Number.isFinite(a) || !Number.isFinite(d) || (a === 0 && b === 0)) continue;
 
     ctx.save();

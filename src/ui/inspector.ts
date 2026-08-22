@@ -1094,6 +1094,8 @@ export function createInspector(store: Store): Inspector {
       onChange: (v, c) => patch({ text: { halo: { opacity: v } } }, c),
     });
 
+    const upright = checkbox('Upright', style.text.upright, (v) => patch({ text: { upright: v } }));
+
     const colorRow = row('Colour', color.el, 'Override colour for every label on this layer');
     const haloBody = el(
       'div',
@@ -1110,6 +1112,7 @@ export function createInspector(store: Store): Inspector {
       row('Opacity', opacity.el),
       row('Font', family.el, 'PDF glyphs are never re-used — labels are redrawn with a system face'),
       row('Size', sizeScale.el, 'Multiplier on the size the PDF authored'),
+      wideRow(upright.el),
       el('div', { class: 'pr-shadow' }, wideRow(haloOn.el), haloBody),
     );
 
@@ -1129,6 +1132,7 @@ export function createInspector(store: Store): Inspector {
       opacity.set(s.text.opacity);
       family.set(s.text.fontFamily);
       sizeScale.set(s.text.sizeScale);
+      upright.set(s.text.upright);
       haloOn.set(s.text.halo.enabled);
       haloColor.set(s.text.halo.color);
       haloWidth.set(s.text.halo.width);

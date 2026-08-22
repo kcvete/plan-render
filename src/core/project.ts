@@ -105,6 +105,7 @@ export function defaultText(): TextStyle {
     opacity: 1,
     fontFamily: 'sans',
     sizeScale: 1,
+    upright: false,
     halo: defaultTextHalo(),
   };
 }

@@ -52,7 +52,7 @@ export const moody: Preset = {
     textureId: 'paper',
     opacity: 1,
     vignette: 0,
-    grain: 0.03,
+    grain: 0.05,
     seed: 11,
   },
   post: { exposure: 0.02, contrast: 0.07, saturation: 0.02, temperature: 0.02 },
@@ -72,29 +72,41 @@ export const moody: Preset = {
         opacity: 0.92,
         fontFamily: 'sans',
         sizeScale: 1,
+        // CAD writes contour elevations and path names along the feature; on a
+        // presentation plan that is a head-tilt per label.
+        upright: true,
         halo: { enabled: true, color: '#ffffff', width: 0.55, opacity: 0.8 },
       },
     },
 
     // Site boundary: the sage ground plane, floating on white with a soft shadow.
+    //
+    // The layer is a single *stroke-only* closed polyline (CONTRACTS §8), so
+    // under the default 'source' override its fill — and therefore its drop
+    // shadow, which is cast from the filled silhouette — never painted at all.
+    // 'closed' is what turns that one outline into the ground plane the whole
+    // render sits on.
     'območje': {
+      fillOverride: 'closed',
       fill: {
         mode: 'texture',
         textureId: 'sage',
-        color: '#94a877',
-        tint: 0.45,
-        scale: 1.6,
+        color: '#8f9f70',
+        tint: 0.42,
+        scale: 0.35,
         rotation: 0,
         opacity: 1,
       },
       effects: {
+        grain: 0.22,
+        grainScale: 1.6,
         dropShadow: {
           enabled: true,
-          blur: 26,
-          offsetX: 6,
-          offsetY: 12,
-          color: '#4a4a42',
-          opacity: 0.3,
+          blur: 17,
+          offsetX: 4,
+          offsetY: 9,
+          color: '#5f5f54',
+          opacity: 0.45,
         },
       },
       stroke: { enabled: true, color: '#8d9a78', width: 0.8, opacity: 0.5, useSourceWidth: false },
@@ -120,11 +132,11 @@ export const moody: Preset = {
       fill: {
         mode: 'texture',
         textureId: 'meadow',
-        color: '#9fb083',
-        tint: 0.5,
-        scale: 1.1,
+        color: '#9aa882',
+        tint: 0.4,
+        scale: 0.3,
         rotation: 24,
-        opacity: 0.55,
+        opacity: 0.25,
         blend: 'normal',
       },
       effects: { feather: 0, grain: 0 },
@@ -141,8 +153,8 @@ export const moody: Preset = {
             fill: {
               mode: 'texture',
               textureId: 'water',
-              color: '#8399a9',
-              tint: 0.9,
+              color: '#6f8698',
+              tint: 0.95,
               scale: 0.15,
               opacity: 1,
               blend: 'normal',
@@ -169,13 +181,13 @@ export const moody: Preset = {
               mode: 'texture',
               textureId: 'meadow',
               color: '#b8c4a0',
-              tint: 0.5,
-              scale: 1.3,
+              tint: 0.45,
+              scale: 0.3,
               rotation: 24,
-              opacity: 0.95,
+              opacity: 0.3,
               blend: 'multiply',
             },
-            effects: { feather: 2.2, grain: 0.05, grainScale: 1.4 },
+            effects: { feather: 3.2, grain: 0.1, grainScale: 0.8 },
           },
         },
         {
@@ -189,10 +201,10 @@ export const moody: Preset = {
             fill: {
               mode: 'texture',
               textureId: 'sage',
-              color: '#7c8f63',
-              tint: 0.7,
-              scale: 1.5,
-              opacity: 0.75,
+              color: '#6d8355',
+              tint: 0.75,
+              scale: 0.4,
+              opacity: 0.8,
               // Not `multiply`: the pass blends as a whole and would make the
               // canopies it carries translucent.
               blend: 'normal',
@@ -200,7 +212,7 @@ export const moody: Preset = {
             effects: { feather: 2.5, grain: 0.04, grainScale: 1.4 },
             symbols: {
               mode: 'forest',
-              spriteSet: 'mixed',
+              spriteSet: 'broadleaf',
               scale: 1,
               scaleJitter: 0.3,
               rotationJitter: 1,
@@ -214,8 +226,8 @@ export const moody: Preset = {
               minArea: 4000,
               // Well above 1: a belt is a closed canopy, so the crowns have to
               // overlap into a mass rather than sit apart like an orchard.
-              density: 2,
-              floorOpacity: 0.42,
+              density: 2.3,
+              floorOpacity: 0.5,
               colorFilter: ['#436426'],
               shadow: {
                 enabled: true,
@@ -239,15 +251,15 @@ export const moody: Preset = {
               mode: 'texture',
               textureId: 'sage',
               color: '#9aa882',
-              tint: 0.6,
-              scale: 1.5,
-              opacity: 0.9,
+              tint: 0.5,
+              scale: 0.32,
+              opacity: 0.32,
               blend: 'multiply',
             },
             // Most of these are the *filled* half of a tree (the sprite is
             // planted from `vegetacija`); feathering melts the leftover disc
             // into the ground instead of leaving a hard green blob.
-            effects: { feather: 3, grain: 0.04, grainScale: 1.4 },
+            effects: { feather: 3, grain: 0.09, grainScale: 0.8 },
           },
         },
         {
@@ -261,9 +273,9 @@ export const moody: Preset = {
             stroke: {
               enabled: true,
               mode: 'color',
-              color: '#cbbe98',
+              color: '#b6b184',
               width: 0.35,
-              opacity: 0.2,
+              opacity: 0.3,
               useSourceWidth: false,
             },
             effects: { feather: 0, grain: 0 },
@@ -287,7 +299,7 @@ export const moody: Preset = {
         opacity: 0.2,
         useSourceWidth: false,
       },
-      fill: { mode: 'color', color: '#d6c79a', opacity: 0.28 },
+      fill: { mode: 'color', color: '#d6c79a', opacity: 0.16 },
       rules: [
         {
           id: 'sk-water',
@@ -302,8 +314,8 @@ export const moody: Preset = {
             fill: {
               mode: 'texture',
               textureId: 'water',
-              color: '#7f95a6',
-              tint: 0.92,
+              color: '#6f8698',
+              tint: 0.95,
               scale: 0.15,
               opacity: 1,
               blend: 'normal',
@@ -320,11 +332,11 @@ export const moody: Preset = {
               feather: 0.4,
               innerShadow: {
                 enabled: true,
-                blur: 8,
+                blur: 11,
                 offsetX: 0,
                 offsetY: 2,
                 color: '#33424e',
-                opacity: 0.5,
+                opacity: 0.62,
               },
             },
           },
@@ -359,9 +371,9 @@ export const moody: Preset = {
     'plastnice1m': {
       stroke: {
         enabled: true,
-        color: '#f4f1e8',
+        color: '#f6f2e6',
         width: 0.55,
-        opacity: 0.38,
+        opacity: 0.5,
         useSourceWidth: false,
       },
     },
@@ -379,7 +391,7 @@ export const moody: Preset = {
         mode: 'texture',
         textureId: 'gravel',
         color: '#d9cfae',
-        tint: 0.72,
+        tint: 0.85,
         scale: 0.45,
         opacity: 0.8,
       },
@@ -392,6 +404,32 @@ export const moody: Preset = {
         useSourceWidth: false,
       },
       effects: { feather: 0.4 },
+      rules: [
+        {
+          id: 'cb-long',
+          name: 'Long access roads',
+          // The three long buffers (half-bbox 733–1,236 pt) are the ones with
+          // the 1,690 pt gap. Closing them to fill does produce the corridor,
+          // but it also produces the spurious triangle between the two far-apart
+          // ends — a 2,472 × 1,415 pt sand wedge hanging off the site's
+          // south-west edge. They read as STYLE-NOTE's "light sandy strokes"
+          // instead; the short buffers, which do close, keep the gravel corridor.
+          match: { minRadius: 400 },
+          style: {
+            fillOverride: 'source',
+            fill: { mode: 'none' },
+            stroke: {
+              enabled: true,
+              mode: 'color',
+              color: '#d3c7a2',
+              width: 2.6,
+              opacity: 0.9,
+              useSourceWidth: false,
+            },
+            effects: { feather: 0 },
+          },
+        },
+      ],
     },
 
     // Water: the stream centrelines stay thin slate strokes; the closed pond /
@@ -416,8 +454,8 @@ export const moody: Preset = {
             fill: {
               mode: 'texture',
               textureId: 'water',
-              color: '#8399a9',
-              tint: 0.92,
+              color: '#6f8698',
+              tint: 0.95,
               scale: 0.15,
               opacity: 1,
             },
@@ -425,11 +463,11 @@ export const moody: Preset = {
               feather: 0.5,
               innerShadow: {
                 enabled: true,
-                blur: 7,
+                blur: 10,
                 offsetX: 0,
                 offsetY: 2,
                 color: '#33424e',
-                opacity: 0.45,
+                opacity: 0.6,
               },
             },
           },
@@ -511,7 +549,7 @@ export const moody: Preset = {
       fill: { mode: 'none' },
       symbols: {
         mode: 'trees',
-        spriteSet: 'mixed',
+        spriteSet: 'broadleaf',
         scale: 1.2,
         scaleJitter: 0.3,
         rotationJitter: 1,
@@ -521,13 +559,15 @@ export const moody: Preset = {
         maxRadius: 40,
         minCircularity: 0.58,
         colorFilter: ['#436426', '#6da33e'],
+        // Hundreds of crowns overlap here, and each shadow multiplies into the
+        // last: at 0.35 the gaps between them silted up into one muddy wash.
         shadow: {
           enabled: true,
-          blur: 7,
+          blur: 6,
           offsetX: 4,
           offsetY: 6,
           color: '#2f3a24',
-          opacity: 0.35,
+          opacity: 0.24,
         },
       },
     },

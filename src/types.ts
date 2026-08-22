@@ -493,6 +493,16 @@ export interface TextStyle {
   fontFamily: TextFontFamily;
   /** Multiplier on the PDF's font size. 1 = as authored. */
   sizeScale: number;
+  /**
+   * Draw every label axis-aligned, dropping the rotation the PDF authored but
+   * keeping the run's position and size.
+   *
+   * CAD sets contour elevations and path names along the feature they annotate,
+   * which is right on a survey drawing and wrong on a presentation plan — a
+   * reader tilts their head at "312" written up a slope. The rotation is still
+   * the stored truth in `PlanTextInfo.matrix`; this only changes how it paints.
+   */
+  upright: boolean;
   halo: TextHaloStyle;
 }
 
