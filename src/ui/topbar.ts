@@ -9,6 +9,7 @@
  */
 
 import { parseProject, retargetProject, serializeProject, type RetargetResult } from '../core/project';
+import { exportLayeredPdfReport } from '../export/pdfExport';
 import type { Project } from '../types';
 import { downloadBlob, el, icon, on } from './dom';
 import { presetOptions } from './presets';
@@ -19,7 +20,21 @@ export interface TopBarCallbacks {
   onPreset(presetId: string): void;
   onImport(project: Project): void;
   onExportPng(dpi: ExportDpi): void;
+  /**
+   * Optional override for the layered-PDF export. When it is absent the top bar
+   * runs the export itself: unlike the PNG path it needs nothing from the app
+   * except the document and the project, both of which are already in the store.
+   */
+  onExportPdf?(dpi: PdfDpi): void;
 }
+
+/**
+ * Raster resolution inside the exported PDF. It is a *separate* control from
+ * the PNG one because it means something different — the linework goes out as
+ * resolution-free vectors either way, and this only sizes the images behind it,
+ * so 300 is affordable here in a way it is not for a flat PNG.
+ */
+export type PdfDpi = 96 | 150 | 200 | 300;
 
 export interface TopBar {
   el: HTMLElement;
@@ -27,6 +42,7 @@ export interface TopBar {
 }
 
 const DPI_OPTIONS: readonly ExportDpi[] = [72, 150, 200];
+const PDF_DPI_OPTIONS: readonly PdfDpi[] = [96, 150, 200, 300];
 
 export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
   const disposers: (() => void)[] = [];
@@ -125,6 +141,65 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     on(exportBtn, 'click', () => cb.onExportPng(Number(dpiSelect.value) as ExportDpi)),
   );
 
+  /* --- layered PDF export --------------------------------------------- */
+  const pdfDpiSelect = el('select', {
+    class: 'pr-select',
+    attrs: { title: 'Resolution of the raster layers inside the PDF' },
+  });
+  for (const dpi of PDF_DPI_OPTIONS) {
+    pdfDpiSelect.appendChild(el('option', { text: `${dpi} dpi`, attrs: { value: dpi } }));
+  }
+  pdfDpiSelect.value = '150';
+  const exportPdfBtn = el(
+    'button',
+    { class: 'pr-btn', attrs: { type: 'button', title: 'Export a layered, vector PDF' } },
+    icon('download'),
+    el('span', { text: 'Export PDF' }),
+  );
+  disposers.push(
+    on(exportPdfBtn, 'click', () => {
+      const dpi = Number(pdfDpiSelect.value) as PdfDpi;
+      if (cb.onExportPdf) {
+        cb.onExportPdf(dpi);
+        return;
+      }
+      void runPdfExport(dpi);
+    }),
+  );
+
+  let pdfBusy = false;
+
+  async function runPdfExport(dpi: PdfDpi): Promise<void> {
+    const doc = store.doc;
+    const project = store.project;
+    if (!doc || !project || pdfBusy) return;
+    pdfBusy = true;
+    exportPdfBtn.disabled = true;
+    store.setBusy(true, 0);
+    store.setStatus(`Writing layered PDF at ${dpi} dpi…`);
+    const started = performance.now();
+    try {
+      const report = await exportLayeredPdfReport(doc, project, {
+        dpi,
+        onProgress: (f) => store.setBusy(true, f),
+      });
+      const name = `${(project.name || 'plan').toLowerCase().replace(/\s+/g, '-')}-${dpi}dpi.pdf`;
+      downloadBlob(report.blob, name);
+      const vectorLayers = report.layers.filter((l) => l.mode !== 'raster').length;
+      store.setStatus(
+        `Saved ${name} — ${report.layerNames.length} layers ` +
+          `(${vectorLayers} with live vectors), ${(report.bytes / 1e6).toFixed(1)} MB, ` +
+          `${((performance.now() - started) / 1000).toFixed(1)} s`,
+      );
+    } catch (err) {
+      store.setStatus(`PDF export failed: ${String(err)}`);
+    } finally {
+      pdfBusy = false;
+      exportPdfBtn.disabled = false;
+      store.setBusy(false);
+    }
+  }
+
   function updateSizeHint(): void {
     const doc = store.doc;
     if (!doc) {
@@ -170,6 +245,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       exportBtn,
       sizeHint,
     ),
+    el('div', { class: 'pr-topbar-group' }, pdfDpiSelect, exportPdfBtn),
     progress,
     fileInput,
     importInput,
