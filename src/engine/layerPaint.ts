@@ -85,18 +85,46 @@ export function strokeUsesSourceColor(style: LayerStyle): boolean {
   return style.stroke.color.toLowerCase() === DEFAULT_STROKE_COLOR;
 }
 
+/**
+ * The batched geometry of one layer: everything {@link paintLayerItems} builds
+ * before it touches the context. `Path2D` objects are context-independent and
+ * the build depends only on the items, the style and the hairline width, so
+ * the renderer caches these across frames (see `PlanRenderer`).
+ */
+export interface LayerBatches {
+  batches: Batch[];
+  texts: PlanItem[];
+  /** Whether the fill batches expect `fillPattern` (texture fill). */
+  usePattern: boolean;
+  items: number;
+}
+
 export function paintLayerItems(
   ctx: Ctx2D,
   items: readonly PlanItem[],
   style: LayerStyle,
   options: LayerPaintOptions,
 ): LayerPaintStats {
+  const built = buildLayerBatches(items, style, options);
+  return paintLayerBatches(ctx, built, style, options);
+}
+
+/** Phase 1 — resolve paint per item and merge runs into `Path2D` batches. */
+export function buildLayerBatches(
+  items: readonly PlanItem[],
+  style: LayerStyle,
+  options: Pick<LayerPaintOptions, 'scale' | 'skip' | 'closedFlags' | 'drawText'> & {
+    fillPattern?: CanvasPattern | null;
+    /** Build for a texture fill without having the pattern yet (cached builds). */
+    usePattern?: boolean;
+  },
+): LayerBatches {
   const { scale, skip, fillPattern, closedFlags } = options;
   const hairline = 1 / scale;
   const fillComposite = blendToComposite(style.fill.blend);
   const strokeComposite = blendToComposite(style.stroke.blend);
   const sourceStrokeColor = strokeUsesSourceColor(style);
-  const usePattern = style.fill.mode === 'texture' && fillPattern != null;
+  const usePattern = style.fill.mode === 'texture' && (options.usePattern ?? fillPattern != null);
   const styledFill = style.fill.mode !== 'none';
   const strokeOn = style.stroke.enabled;
   // `useSourceWidth` with an explicit non-zero width still means "use my width":
@@ -202,7 +230,20 @@ export function paintLayerItems(
     }
   }
 
-  /* ---- flush, in the order the batches were opened ---- */
+  return { batches, texts, usePattern, items: stats.items };
+}
+
+/** Phase 2 — replay the batches into a context, in the order they were opened. */
+export function paintLayerBatches(
+  ctx: Ctx2D,
+  built: LayerBatches,
+  style: LayerStyle,
+  options: Pick<LayerPaintOptions, 'scale' | 'fillPattern'>,
+): LayerPaintStats {
+  const { batches, texts } = built;
+  const fillPattern = options.fillPattern ?? null;
+  const stats: LayerPaintStats = { items: built.items, batches: 0, fills: 0, strokes: 0 };
+
   for (const batch of batches) {
     ctx.globalCompositeOperation = batch.composite;
     ctx.globalAlpha = 1;

@@ -60,9 +60,59 @@ export function getTexture(req: TextureRequest): Promise<ImageBitmap> {
       textureCache.delete(key);
       throw err;
     });
+    const promise = entry;
+    void promise.then((bitmap) => readyTextures.set(promise, bitmap), () => undefined);
     textureCache.set(key, entry);
   }
   return entry;
+}
+
+/**
+ * An already-generated texture of this kind/seed/colour at *any* resolution,
+ * or `null`. Used for interactive frames, where a stale mip level beats a
+ * synchronous regeneration stall. Prefers the size closest to `req.size`.
+ */
+export function peekTexture(req: TextureRequest): ImageBitmap | null {
+  const prefix = `${req.kind}|${req.seed}|`;
+  const suffix = `|${req.color ?? ''}`;
+  let best: ImageBitmap | null = null;
+  let bestDist = Infinity;
+  for (const [key, value] of textureCache) {
+    if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
+    const ready = readyTextures.get(value);
+    if (!ready) continue;
+    const size = Number(key.slice(prefix.length, key.length - suffix.length));
+    const dist = Math.abs(Math.log2(size) - Math.log2(req.size));
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = ready;
+    }
+  }
+  return best;
+}
+
+/** Resolved bitmaps, so {@link peekTexture} can answer synchronously. */
+const readyTextures = new WeakMap<Promise<ImageBitmap>, ImageBitmap>();
+const readySprites = new WeakMap<Promise<TreeSprite[]>, TreeSprite[]>();
+
+/** Sprite-set analogue of {@link peekTexture}: any ready resolution, closest first. */
+export function peekTreeSprites(req: SpriteRequest): TreeSprite[] | null {
+  const prefix = `${req.set}|${req.seed}|`;
+  const suffix = `|${req.count}`;
+  let best: TreeSprite[] | null = null;
+  let bestDist = Infinity;
+  for (const [key, value] of spriteCache) {
+    if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
+    const ready = readySprites.get(value);
+    if (!ready) continue;
+    const size = Number(key.slice(prefix.length, key.length - suffix.length));
+    const dist = Math.abs(Math.log2(size) - Math.log2(req.size));
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = ready;
+    }
+  }
+  return best;
 }
 
 export function getTreeSprites(req: SpriteRequest): Promise<TreeSprite[]> {
@@ -73,6 +123,8 @@ export function getTreeSprites(req: SpriteRequest): Promise<TreeSprite[]> {
       spriteCache.delete(key);
       throw err;
     });
+    const promise = entry;
+    void promise.then((sprites) => readySprites.set(promise, sprites), () => undefined);
     spriteCache.set(key, entry);
   }
   return entry;

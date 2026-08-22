@@ -7,7 +7,7 @@
  */
 
 export { createRenderer, render, sharedRenderer, PlanRenderer, DEFAULT_MAX_TILE } from './renderer';
-export type { Prepared, TileGeom, LayerPrep } from './renderer';
+export type { Prepared, TileGeom, LayerPrep, InteractiveRenderOptions } from './renderer';
 export { exportPng, exportPngDataUrl, exportPngWith, blobToDataUrl } from './export';
 export { setAssetProvider, usingFallbackAssets, clearAssetCache, TEXTURE_TILE_PT } from './assets';
 export { generateTextureFallback, generateTreeSpritesFallback } from './fallbackAssets';

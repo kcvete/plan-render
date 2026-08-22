@@ -8,7 +8,9 @@
  *
  * Requests are coalesced:
  *   - pan / zoom      -> next animation frame, `preview: true`
- *   - style edits     -> debounced, `preview: false`
+ *   - style edits     -> throttled to one paint per `renderDebounce` ms while
+ *                        the edits keep coming (live slider feedback), plus a
+ *                        trailing paint for the final value, `preview: false`
  */
 
 import type { Viewport as PageViewport } from '../types';
@@ -73,6 +75,16 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
   let rafId = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pendingPreview = false;
+  /** When the last non-preview paint was handed to `onRender`. */
+  let lastPaintAt = -Infinity;
+  /**
+   * How long the main thread was busy after the last full paint. The render
+   * itself runs synchronously once its (cached) assets resolve, so a
+   * zero-delay timer queued right after `onRender` fires when it is done.
+   * Used to widen the throttle on slow machines: a drag should never spend
+   * more than ~1/3 of its time rendering.
+   */
+  let lastPaintCost = 0;
 
   /* --- sizing --------------------------------------------------------- */
 
@@ -181,8 +193,25 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
     const req = request(pendingPreview);
     pendingPreview = false;
     if (!req) return;
+    if (!req.preview) {
+      lastPaintAt = performance.now();
+      // A full paint supersedes any trailing one that was waiting.
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      const started = lastPaintAt;
+      setTimeout(() => {
+        lastPaintCost = performance.now() - started;
+      }, 0);
+    }
     if (opts.onRender) opts.onRender(req);
     else drawPlaceholder(req);
+  }
+
+  /** Minimum gap between full paints while edits keep coming. */
+  function throttleMs(): number {
+    return Math.max(debounceMs, lastPaintCost * 2);
   }
 
   function invalidate(o: { preview?: boolean; immediate?: boolean } = {}): void {
@@ -195,11 +224,28 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
       });
       return;
     }
-    if (timer !== null) clearTimeout(timer);
+    // Style edit: paint now if the last full paint is old enough, otherwise
+    // wait out the remainder (one trailing timer, never reset while waiting —
+    // so a continuous drag keeps producing frames instead of starving).
+    const elapsed = performance.now() - lastPaintAt;
+    const gap = throttleMs();
+    if (elapsed >= gap) {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        paint();
+      });
+      return;
+    }
+    if (timer !== null) return;
     timer = setTimeout(() => {
       timer = null;
       paint();
-    }, debounceMs);
+    }, gap - elapsed);
   }
 
   /** Grid fallback so the viewport is never a blank void before the engine lands. */

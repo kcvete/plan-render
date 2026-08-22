@@ -37,7 +37,14 @@ import type {
   Renderer,
   TreeSprite,
 } from '../types';
-import { TEXTURE_TILE_PT, getTexture, getTreeSprites, textureSizeFor } from './assets';
+import {
+  TEXTURE_TILE_PT,
+  getTexture,
+  getTreeSprites,
+  peekTexture,
+  peekTreeSprites,
+  textureSizeFor,
+} from './assets';
 import { type BackgroundPaint, paintBackground, paintGlobalOverlay } from './background';
 import { type BlurBackend, createBlurBackend } from './blur';
 import {
@@ -54,7 +61,12 @@ import {
 } from './canvas';
 import { blendToComposite } from './composite';
 import { type EffectContext, applyEffects, effectPaddingPt, hasEffects, shadowReachPt } from './effects';
-import { computeClosedFlags, paintLayerItems } from './layerPaint';
+import {
+  type LayerBatches,
+  buildLayerBatches,
+  computeClosedFlags,
+  paintLayerBatches,
+} from './layerPaint';
 import { applyPost } from './post';
 import { hashString } from './rng';
 import { EMPTY_SYMBOL_PLAN, type SymbolPlan, drawSymbols, planSymbols, spriteSizeFor } from './symbols';
@@ -65,6 +77,12 @@ export const DEFAULT_MAX_TILE = 8192;
 const MAX_PAD_PT = 512;
 /** Sprite variants generated per tree style. */
 const SPRITE_VARIANTS = 8;
+/**
+ * Byte budget for cached per-layer rasters (see {@link PlanRenderer.layerCache}).
+ * 320 MB is eight 3360×2100 RGBA buffers — a Retina 1680×1050 window with the
+ * Moody preset fits; bigger windows degrade to caching fewer layers.
+ */
+const LAYER_CACHE_BYTES = 320 * 1024 * 1024;
 
 /* ------------------------------------------------------------------ */
 /* Per-render preparation                                              */
@@ -84,14 +102,38 @@ export interface LayerPrep {
   seed: number;
 }
 
+/** Engine-only extras accepted by {@link PlanRenderer.renderTo} on top of the contract options. */
+export interface InteractiveRenderOptions extends RenderOptions {
+  /**
+   * Let `prepare` substitute an already-generated resolution of a texture
+   * instead of waiting for the exact one (which may be synthesising in a
+   * worker). The exact assets are requested in the background and
+   * {@link PlanRenderer.lastStaleAssets} resolves when they are ready, so the
+   * caller can paint again. Never set for exports.
+   */
+  allowStaleTextures?: boolean;
+}
+
 export interface Prepared {
   layers: LayerPrep[];
+  /** True when some texture was substituted (see `allowStaleTextures`). */
+  stale: boolean;
   background: BackgroundPaint;
   /** Output px per page pt. */
   scale: number;
   preview: boolean;
   /** Effect margin in page pt. */
   padPt: number;
+}
+
+/** Wall-clock breakdown of the most recent `renderTileInto`, for profiling. */
+export interface RenderProfile {
+  prepareMs: number;
+  backgroundMs: number;
+  layers: { layerId: string; buffered: boolean; paintMs: number; effectsMs: number; compositeMs: number }[];
+  overlayMs: number;
+  postMs: number;
+  totalMs: number;
 }
 
 export interface TileGeom {
@@ -136,7 +178,37 @@ export class PlanRenderer implements Renderer {
   /** `layerId|JSON(symbols)` → plan. Circle selection is style-dependent. */
   private readonly symbolPlanCache = new Map<string, SymbolPlan>();
   private readonly tintCache = new Map<string, Promise<ImageBitmap>>();
+  /**
+   * Batched `Path2D` geometry per layer. The build is pure JS over up to 44k
+   * items (~40 ms) and depends only on style + hairline width, not on the view,
+   * so it survives pans, zooms (for stroke-less layers) and edits to *other*
+   * layers.
+   */
+  private readonly batchCache = new Map<string, { key: string; built: LayerBatches }>();
+  /**
+   * Finished (painted + effects applied) rasters of buffered layers, keyed by
+   * everything that feeds them. A slider on one layer then re-rasterises that
+   * layer alone and re-composites the rest from here. Bounded by
+   * {@link LAYER_CACHE_BYTES}; entries are pool canvases held as "busy".
+   */
+  private readonly rasterCache = new Map<string, { key: string; canvas: AnyCanvas; bytes: number }>();
+  private rasterCacheBytes = 0;
+  /** Set to `false` to disable the per-layer raster cache (tests, low memory). */
+  layerCache = true;
+  /**
+   * Resolves once the exact-resolution assets the last `allowStaleTextures`
+   * render substituted have been generated; `null` when nothing was stale.
+   */
+  lastStaleAssets: Promise<void> | null = null;
   private disposed = false;
+  /** Breakdown of the last frame — diagnostics only. */
+  lastProfile: RenderProfile | null = null;
+  /**
+   * Force the GPU-backed 2D context to flush after every stage so the profile
+   * attributes time to the stage that did the work rather than to whichever
+   * stage first read pixels back. Profiling only — it slows the frame down.
+   */
+  profileSync = false;
 
   constructor(doc: PlanDocument, preferWebGL: boolean) {
     this.doc = doc;
@@ -171,7 +243,7 @@ export class PlanRenderer implements Renderer {
   async renderTo(
     target: AnyCanvas,
     project: Project,
-    options: RenderOptions,
+    options: InteractiveRenderOptions,
   ): Promise<RenderResult> {
     if (this.disposed) throw new Error('plan-render: renderer disposed');
     const started = now();
@@ -179,7 +251,9 @@ export class PlanRenderer implements Renderer {
     const preview = options.preview === true;
     const maxTile = Math.max(256, options.maxTile ?? DEFAULT_MAX_TILE);
 
-    const prepared = await this.prepare(project, scale, preview);
+    const tPrep = now();
+    const prepared = await this.prepare(project, scale, preview, options.allowStaleTextures === true);
+    const prepareMs = now() - tPrep;
     throwIfAborted(options.signal);
 
     resizeCanvas(target, width, height);
@@ -199,8 +273,10 @@ export class PlanRenderer implements Renderer {
           height,
         },
         options.signal,
+        true,
       );
       options.onProgress?.(1);
+      if (this.lastProfile) this.lastProfile.prepareMs = prepareMs;
     } else {
       if (!canvasFits(width, height)) {
         throw new Error(
@@ -237,6 +313,17 @@ export class PlanRenderer implements Renderer {
     this.symbolPlanCache.clear();
     this.tintCache.clear();
     this.itemsByLayer.clear();
+    this.batchCache.clear();
+    this.rasterCache.clear();
+    this.rasterCacheBytes = 0;
+  }
+
+  /** Drop cached per-layer rasters and geometry batches (e.g. on memory pressure). */
+  clearLayerCache(): void {
+    for (const entry of this.rasterCache.values()) this.pool.release(entry.canvas);
+    this.rasterCache.clear();
+    this.rasterCacheBytes = 0;
+    this.batchCache.clear();
   }
 
   /* ---------------- internals ---------------- */
@@ -288,8 +375,14 @@ export class PlanRenderer implements Renderer {
     return plan;
   }
 
-  async prepare(project: Project, scale: number, preview: boolean): Promise<Prepared> {
+  async prepare(
+    project: Project,
+    scale: number,
+    preview: boolean,
+    allowStale = false,
+  ): Promise<Prepared> {
     const layers: LayerPrep[] = [];
+    const exactPending: Promise<unknown>[] = [];
     for (const layerId of paintOrder(this.doc, project)) {
       const style = styleFor(project, layerId);
       if (!style.visible || style.opacity <= 0) continue;
@@ -301,18 +394,36 @@ export class PlanRenderer implements Renderer {
       if (style.fill.mode === 'texture') {
         const size = textureSizeFor(scale, style.fill.scale);
         const seed = hashString(layerId) ^ 0x51ed;
-        const base = await getTexture({ kind: style.fill.textureId, seed, size });
+        // While interacting, any already-generated resolution of this texture
+        // will do — synthesising a new 2048² tile per zoom bucket takes
+        // hundreds of ms. The exact size is requested in the background and the
+        // caller repaints when `lastStaleAssets` resolves.
+        const req = { kind: style.fill.textureId, seed, size };
+        let base: ImageBitmap | null = null;
+        if (preview || allowStale) {
+          base = peekTexture(req);
+          if (base && base.width !== size) exactPending.push(getTexture(req));
+        }
+        base ??= await getTexture(req);
         texture = style.fill.tint > 0 ? await this.tint(base, style.fill.color, style.fill.tint) : base;
       }
 
       let sprites: readonly TreeSprite[] = [];
       if (plan.placements.length > 0) {
-        sprites = await getTreeSprites({
+        const req = {
           set: style.symbols.spriteSet,
           seed: style.symbols.seed,
           size: spriteSizeFor(plan, style.symbols, scale),
           count: SPRITE_VARIANTS,
-        });
+        };
+        // Same substitution as textures: sprites are drawn scaled to the
+        // canopy radius, so a neighbouring resolution is fine for one frame.
+        let ready: readonly TreeSprite[] | null = null;
+        if (preview || allowStale) {
+          ready = peekTreeSprites(req);
+          if (ready && ready[0] && ready[0].canopy.width !== req.size) exactPending.push(getTreeSprites(req));
+        }
+        sprites = ready ?? (await getTreeSprites(req));
       }
 
       layers.push({
@@ -337,6 +448,13 @@ export class PlanRenderer implements Renderer {
       });
     }
 
+    const stale = exactPending.length > 0;
+    if (!preview) {
+      this.lastStaleAssets = stale
+        ? Promise.all(exactPending).then(() => undefined, () => undefined)
+        : null;
+    }
+
     return {
       layers,
       background: {
@@ -346,6 +464,7 @@ export class PlanRenderer implements Renderer {
       scale,
       preview,
       padPt: this.paddingPt(project, preview),
+      stale,
     };
   }
 
@@ -370,14 +489,30 @@ export class PlanRenderer implements Renderer {
     return entry;
   }
 
-  /** Draw the whole scene into one canvas. Synchronous — all assets are ready. */
+  /**
+   * Draw the whole scene into one canvas. Synchronous — all assets are ready.
+   *
+   * `useCache` lets buffered layers be served from / stored into the per-layer
+   * raster cache. Only the interactive single-canvas path opts in; export
+   * tiles are one-shot and would just churn the cache.
+   */
   renderTileInto(
     canvas: AnyCanvas,
     project: Project,
     prepared: Prepared,
     geom: TileGeom,
     signal?: AbortSignal,
+    useCache = false,
   ): void {
+    const profile: RenderProfile = {
+      prepareMs: 0,
+      backgroundMs: 0,
+      layers: [],
+      overlayMs: 0,
+      postMs: 0,
+      totalMs: 0,
+    };
+    const tStart = now();
     const ctx = get2d(canvas);
     resetCtx(ctx);
     ctx.clearRect(0, 0, geom.width, geom.height);
@@ -402,45 +537,123 @@ export class PlanRenderer implements Renderer {
       geom.width,
       geom.height,
     );
+    if (this.profileSync) flushCtx(ctx);
+    profile.backgroundMs = now() - tStart;
 
     for (const prep of prepared.layers) {
       throwIfAborted(signal);
       const style = prep.style;
       const buffered = hasEffects(style.effects, prepared.preview) || style.opacity < 1;
+      const entry = { layerId: prep.layerId, buffered, paintMs: 0, effectsMs: 0, compositeMs: 0 };
+      profile.layers.push(entry);
+      const t0 = now();
 
       if (!buffered) {
         setPageTransform(ctx, geom);
         this.paintLayer(ctx, prep, geom);
+        if (this.profileSync) flushCtx(ctx);
+        entry.paintMs = now() - t0;
         continue;
       }
 
-      const buffer = this.pool.acquire(geom.width, geom.height);
-      const bctx = get2d(buffer);
-      resetCtx(bctx);
-      bctx.lineJoin = 'round';
-      bctx.lineCap = 'round';
-      setPageTransform(bctx, geom);
-      this.paintLayer(bctx, prep, geom);
-      resetCtx(bctx);
+      // Everything the finished raster depends on. `style` covers the texture,
+      // sprites and symbol plan (all derived from it + scale); `seed` is fixed
+      // per layer; the geometry fields pin the view and the tile origin.
+      const cacheKey =
+        `${prep.layerId}|${JSON.stringify(style)}|${geom.scale}|${geom.width}x${geom.height}|` +
+        `${geom.viewportX},${geom.viewportY}|${geom.originX},${geom.originY}|${prepared.preview ? 1 : 0}|` +
+        `${prep.texture ? prep.texture.width : 0}|${prep.sprites[0] ? prep.sprites[0].canopy.width : 0}`;
+      const caching = useCache && this.layerCache;
+      const cached = caching ? this.rasterCache.get(prep.layerId) : undefined;
+      let composited: AnyCanvas;
+      let buffer: AnyCanvas | null = null;
+      let t2: number;
+      if (cached && cached.key === cacheKey) {
+        composited = cached.canvas;
+        t2 = now();
+      } else {
+        buffer = this.pool.acquire(geom.width, geom.height);
+        const bctx = get2d(buffer);
+        resetCtx(bctx);
+        bctx.lineJoin = 'round';
+        bctx.lineCap = 'round';
+        setPageTransform(bctx, geom);
+        this.paintLayer(bctx, prep, geom);
+        resetCtx(bctx);
+        if (this.profileSync) flushCtx(bctx);
+        const t1 = now();
+        entry.paintMs = t1 - t0;
 
-      const composited = applyEffects(buffer, style.effects, effectCtx, prep.seed);
+        composited = applyEffects(buffer, style.effects, effectCtx, prep.seed);
+        if (this.profileSync) flushCtx(get2d(composited));
+        t2 = now();
+        entry.effectsMs = t2 - t1;
+      }
 
       resetCtx(ctx);
       ctx.globalAlpha = Math.max(0, Math.min(1, style.opacity));
       ctx.globalCompositeOperation = layerBlend(style);
       ctx.drawImage(composited, 0, 0);
       resetCtx(ctx);
+      if (this.profileSync) flushCtx(ctx);
+      entry.compositeMs = now() - t2;
 
-      if (composited !== buffer) this.pool.release(composited);
-      this.pool.release(buffer);
+      if (buffer) {
+        if (composited !== buffer) this.pool.release(buffer);
+        if (caching) this.storeRaster(prep.layerId, cacheKey, composited, geom.width * geom.height * 4);
+        else this.pool.release(composited);
+      }
     }
 
+    const tOverlay = now();
     setPageTransform(ctx, geom);
     paintGlobalOverlay(ctx, project.background, this.doc.pageSize, geom.scale);
     resetCtx(ctx);
+    if (this.profileSync) flushCtx(ctx);
+    const tPost = now();
+    profile.overlayMs = tPost - tOverlay;
 
     applyPost(ctx, project.post, geom.width, geom.height);
     resetCtx(ctx);
+    profile.postMs = now() - tPost;
+    profile.totalMs = now() - tStart;
+    this.lastProfile = profile;
+  }
+
+  /** Keep `canvas` as the cached raster for `layerId`, or release it if it does not fit. */
+  private storeRaster(layerId: string, key: string, canvas: AnyCanvas, bytes: number): void {
+    const previous = this.rasterCache.get(layerId);
+    if (previous) {
+      this.rasterCache.delete(layerId);
+      this.rasterCacheBytes -= previous.bytes;
+      this.pool.release(previous.canvas);
+    }
+    if (!this.layerCache || this.rasterCacheBytes + bytes > LAYER_CACHE_BYTES) {
+      this.pool.release(canvas);
+      return;
+    }
+    this.rasterCache.set(layerId, { key, canvas, bytes });
+    this.rasterCacheBytes += bytes;
+  }
+
+  /** Batched geometry for a layer, rebuilt only when its inputs change. */
+  private batchesFor(prep: LayerPrep, scale: number, usePattern: boolean): LayerBatches {
+    const style = prep.style;
+    // The hairline (1/scale) only reaches the batches through stroke widths.
+    const hairlineKey = style.stroke.enabled ? scale : 0;
+    const key =
+      `${JSON.stringify(style.fill)}|${JSON.stringify(style.stroke)}|` +
+      `${JSON.stringify(style.symbols)}|${hairlineKey}|${usePattern ? 1 : 0}`;
+    const cached = this.batchCache.get(prep.layerId);
+    if (cached && cached.key === key) return cached.built;
+    const built = buildLayerBatches(prep.items, style, {
+      scale,
+      skip: prep.symbols.skip,
+      closedFlags: this.closedFlags,
+      usePattern,
+    });
+    this.batchCache.set(prep.layerId, { key, built });
+    return built;
   }
 
   private paintLayer(ctx: Ctx2D, prep: LayerPrep, geom: TileGeom): void {
@@ -458,12 +671,8 @@ export class PlanRenderer implements Renderer {
     }
 
     if (prep.items.length > 0) {
-      paintLayerItems(ctx, prep.items, style, {
-        scale: geom.scale,
-        skip: prep.symbols.skip,
-        fillPattern: pattern,
-        closedFlags: this.closedFlags,
-      });
+      const built = this.batchesFor(prep, geom.scale, pattern != null);
+      paintLayerBatches(ctx, built, style, { scale: geom.scale, fillPattern: pattern });
     }
 
     if (prep.symbols.placements.length > 0 && prep.sprites.length > 0) {
@@ -520,6 +729,11 @@ export class PlanRenderer implements Renderer {
       await yieldToEventLoop();
     }
   }
+}
+
+/** Force pending 2D work to complete (profiling only). */
+function flushCtx(ctx: Ctx2D): void {
+  ctx.getImageData(0, 0, 1, 1);
 }
 
 function now(): number {

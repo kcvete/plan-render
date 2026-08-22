@@ -24,9 +24,10 @@ import { createProject, parseProject } from './core/project';
 import { getTextureThumbnailData, toCanvas } from './assets';
 import { generateTexture } from './assets/textures';
 import { generateTreeSprites } from './assets/sprites';
-import { exportPngWith, PlanRenderer, setAssetProvider } from './engine';
+import { createCanvas, exportPngWith, PlanRenderer, setAssetProvider, type AnyCanvas } from './engine';
 import { createPlanPanel, setTextureThumbProvider, type RenderRequest } from './ui';
-import type { PlanDocument, Project, TextureId } from './types';
+import type { AssetWorkerRequest, AssetWorkerResponse } from './assetWorker';
+import type { AssetProvider, PlanDocument, Project, TextureId } from './types';
 
 /** Sample shipped with the repo. `public/samples` in a build, `/samples` in dev. */
 const SAMPLE_URL = 'samples/tloris.pdf';
@@ -36,7 +37,70 @@ const DEFAULT_PRESET = 'moody';
 /* Wire the real procedural art into the engine and the UI swatches     */
 /* ------------------------------------------------------------------ */
 
-setAssetProvider({ generateTexture, generateTreeSprites });
+setAssetProvider(workerAssetProvider());
+
+/**
+ * Run the procedural generators in a worker (see `assetWorker.ts`) so a zoom
+ * that needs new texture/sprite resolutions never blocks input. Same code,
+ * same pixels; falls back to the in-thread generators if the worker cannot
+ * start or a request fails.
+ */
+function workerAssetProvider(): AssetProvider {
+  const fallback: AssetProvider = { generateTexture, generateTreeSprites };
+  let worker: Worker | null = null;
+  try {
+    worker = new Worker(new URL('./assetWorker.ts', import.meta.url), { type: 'module' });
+  } catch (err) {
+    console.warn('plan-render: asset worker unavailable, generating on the main thread', err);
+    return fallback;
+  }
+  const pending = new Map<number, { resolve: (v: AssetWorkerResponse) => void; reject: (e: unknown) => void }>();
+  let nextId = 1;
+  worker.onmessage = (ev: MessageEvent<AssetWorkerResponse>) => {
+    const entry = pending.get(ev.data.id);
+    if (!entry) return;
+    pending.delete(ev.data.id);
+    if ('error' in ev.data) entry.reject(new Error(ev.data.error));
+    else entry.resolve(ev.data);
+  };
+  worker.onerror = (ev) => {
+    console.warn('plan-render: asset worker failed, falling back to the main thread', ev.message);
+    for (const entry of pending.values()) entry.reject(new Error(ev.message));
+    pending.clear();
+    worker?.terminate();
+    worker = null;
+  };
+  const ask = (msg: Omit<AssetWorkerRequest, 'id'>): Promise<AssetWorkerResponse> =>
+    new Promise((resolve, reject) => {
+      if (!worker) {
+        reject(new Error('worker gone'));
+        return;
+      }
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      worker.postMessage({ id, ...msg });
+    });
+  return {
+    async generateTexture(req) {
+      try {
+        const res = await ask({ kind: 'texture', req });
+        if ('bitmap' in res) return res.bitmap;
+      } catch {
+        /* fall through */
+      }
+      return fallback.generateTexture(req);
+    },
+    async generateTreeSprites(req) {
+      try {
+        const res = await ask({ kind: 'sprites', req });
+        if ('sprites' in res) return res.sprites;
+      } catch {
+        /* fall through */
+      }
+      return fallback.generateTreeSprites(req);
+    },
+  };
+}
 
 setTextureThumbProvider((id: TextureId, size: number) => {
   try {
@@ -69,8 +133,40 @@ let project: Project | null = null;
 let renderer: PlanRenderer | null = null;
 /** Aborts the in-flight preview when a newer frame is requested. */
 let renderToken = 0;
+let renderAbort: AbortController | null = null;
 let exportAbort: AbortController | null = null;
 let framesPainted = 0;
+
+/**
+ * The last full frame, kept off-screen. While the user pans or zooms the
+ * visible canvas is repainted by *transforming this* (a single drawImage),
+ * and a crisp re-render is scheduled once the gesture has been quiet for
+ * {@link CRISP_DELAY_MS}. Renders go into the back buffer first, so a frame
+ * that is superseded mid-flight never reaches the screen.
+ */
+const CRISP_DELAY_MS = 150;
+let back: AnyCanvas | null = null;
+interface FrameGeom {
+  viewport: RenderRequest['viewport'];
+  /** Device px per page pt. */
+  pxPerPt: number;
+  width: number;
+  height: number;
+  preview: boolean;
+}
+let lastFrame: FrameGeom | null = null;
+
+function sameGeom(a: FrameGeom, req: RenderRequest): boolean {
+  return (
+    a.width === req.width &&
+    a.height === req.height &&
+    a.pxPerPt === req.dpi / 72 &&
+    a.viewport.x === req.viewport.x &&
+    a.viewport.y === req.viewport.y
+  );
+}
+let crispTimer: ReturnType<typeof setTimeout> | null = null;
+let blitsPainted = 0;
 
 const timings: Timings = { loadMs: 0, renderMs: 0, exportMs: 0, exportSize: null };
 
@@ -127,6 +223,7 @@ export async function openPdf(
   doc = loaded.doc;
   renderer = new PlanRenderer(doc, true);
   framesPainted = 0;
+  lastFrame = null;
   document.body.dataset.ready = 'false';
 
   panel.setDocument(doc);
@@ -150,24 +247,107 @@ export async function openPdf(
 
 async function paint(req: RenderRequest): Promise<void> {
   if (!doc || !project || !renderer) return;
+
+  // Interactive pan/zoom: reuse the last frame and re-render once it settles.
+  if (req.preview && back && lastFrame) {
+    blitLastFrame(req);
+    return;
+  }
+
   const token = ++renderToken;
+  renderAbort?.abort();
+  const abort = new AbortController();
+  renderAbort = abort;
   const t0 = performance.now();
   try {
-    await renderer.renderTo(req.canvas, project, {
+    // The store's project is the freshest: `project` here only catches up on
+    // the coalesced `onProjectChange`, which lags a slider drag by ~90 ms.
+    const current = panel.store.project ?? project;
+    back ??= createCanvas(req.width, req.height);
+    await renderer.renderTo(back, current, {
       dpi: req.dpi,
       viewport: req.viewport,
       preview: req.preview,
+      signal: abort.signal,
+      // Never wait on texture synthesis for an interactive frame: paint with
+      // whatever resolution exists and repaint when the exact one lands.
+      allowStaleTextures: true,
     });
     if (token !== renderToken) return; // superseded mid-flight
+    if (!req.preview && renderer.lastStaleAssets) {
+      const r = renderer;
+      void renderer.lastStaleAssets.then(() => {
+        if (renderer !== r || token !== renderToken) return;
+        const next = panel.renderRequest(false);
+        if (next) void paint(next);
+      });
+    }
+    lastFrame = {
+      viewport: req.viewport,
+      pxPerPt: req.dpi / 72,
+      width: req.width,
+      height: req.height,
+      preview: req.preview,
+    };
+    // The view may have moved while this frame was in flight; if so, show it
+    // transformed rather than snapping back to where the gesture started.
+    const liveReq = panel.renderRequest(true);
+    if (liveReq && !sameGeom(lastFrame, liveReq)) {
+      blitLastFrame(liveReq);
+    } else {
+      const ctx = req.canvas.getContext('2d');
+      if (ctx) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.clearRect(0, 0, req.canvas.width, req.canvas.height);
+        ctx.drawImage(back, 0, 0);
+      }
+    }
     timings.renderMs = performance.now() - t0;
     framesPainted++;
     document.body.dataset.ready = 'true';
     document.body.dataset.frames = String(framesPainted);
     if (!req.preview) panel.setStatus(`Rendered in ${timings.renderMs.toFixed(0)} ms`);
   } catch (err) {
+    if (abort.signal.aborted) return; // superseded — expected
     console.error(err);
     panel.setStatus(`Render failed: ${String(err)}`);
   }
+}
+
+/** Paint the last full frame under the new view transform, then schedule a crisp one. */
+function blitLastFrame(req: RenderRequest): void {
+  if (!back || !lastFrame) return;
+  const ctx = req.canvas.getContext('2d');
+  if (!ctx) return;
+  const s = req.dpi / 72;
+  const k = s / lastFrame.pxPerPt;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.clearRect(0, 0, req.canvas.width, req.canvas.height);
+  ctx.drawImage(
+    back,
+    0,
+    0,
+    lastFrame.width,
+    lastFrame.height,
+    (lastFrame.viewport.x - req.viewport.x) * s,
+    (lastFrame.viewport.y - req.viewport.y) * s,
+    lastFrame.width * k,
+    lastFrame.height * k,
+  );
+  blitsPainted++;
+  document.body.dataset.blits = String(blitsPainted);
+
+  if (crispTimer !== null) clearTimeout(crispTimer);
+  crispTimer = setTimeout(() => {
+    crispTimer = null;
+    // Skip when a full-quality frame for exactly this view already landed
+    // (the viewport's own pointer-up repaint usually beats this timer).
+    const next = panel.renderRequest(false);
+    if (!next || (lastFrame && !lastFrame.preview && sameGeom(lastFrame, next))) return;
+    void paint(next);
+  }, CRISP_DELAY_MS);
 }
 
 /** Force a full-quality repaint and resolve once the pixels are on screen. */
@@ -253,6 +433,12 @@ export interface PlanRenderApi {
   readonly timings: Timings;
   /** Names of the built-in presets. */
   readonly presetIds: string[];
+  /** Timing breakdown of the last painted frame (diagnostics). */
+  readonly profile: unknown;
+  /** Flush the canvas after every render stage so `profile` is attributable. */
+  profileSync: boolean;
+  /** Drop the per-layer raster + geometry caches (benchmarks). */
+  clearCaches(): void;
 }
 
 const api: PlanRenderApi = {
@@ -300,6 +486,15 @@ const api: PlanRenderApi = {
   },
   get presetIds() {
     return panel.presetIds;
+  },
+  get profile() {
+    return renderer?.lastProfile ?? null;
+  },
+  set profileSync(on: boolean) {
+    if (renderer) renderer.profileSync = on;
+  },
+  clearCaches() {
+    renderer?.clearLayerCache();
   },
 };
 
