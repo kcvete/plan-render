@@ -18,6 +18,7 @@
     "test:engine": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/engine-test.ts",
     "test:text": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/text-test.ts",
     "test:pdf-export": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/pdf-export-check.ts",
+    "test:history": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/history-test.ts",
     "dxf": "tsx scripts/dxf-export.ts",
     "dxf-check": "tsx scripts/dxf-check.ts"
   },

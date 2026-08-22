@@ -20,12 +20,20 @@
 import './style.css';
 import { loadPlanDocument } from './core/loadPdf';
 import { configurePdfWorker, PDFJS_ASSETS } from './core/pdfWorker';
-import { createProject, parseProject, retargetProject } from './core/project';
+import { createProject, parseProject, retargetProject, serializeProject } from './core/project';
 import { getTextureThumbnailData, toDataUrl } from './assets';
 import { generateTexture } from './assets/textures';
 import { generateTreeSprites } from './assets/sprites';
 import { createCanvas, exportPngWith, PlanRenderer, setAssetProvider, type AnyCanvas } from './engine';
 import { createPlanPanel, setTextureThumbProvider, type RenderRequest } from './ui';
+import {
+  createPersistence,
+  createStartPanel,
+  hashBytes,
+  onRecentPanelRequest,
+  thumbnailFrom,
+  type SessionRecord,
+} from './ui/persist';
 import type { AssetWorkerRequest, AssetWorkerResponse } from './assetWorker';
 import type { AssetProvider, PlanDocument, Project, TextureId } from './types';
 
@@ -134,6 +142,9 @@ interface Timings {
 let doc: PlanDocument | null = null;
 let project: Project | null = null;
 let renderer: PlanRenderer | null = null;
+/** SHA-256 of the open PDF — the key every saved session is filed under. */
+let docHash: string | null = null;
+let docName = 'document';
 /** Aborts the in-flight preview when a newer frame is requested. */
 let renderToken = 0;
 let renderAbort: AbortController | null = null;
@@ -198,6 +209,7 @@ const panel = createPlanPanel({
 
   async onOpenFile(file) {
     await openPdf(await file.arrayBuffer(), file.name);
+    startPanel.hide();
   },
 
   onRender(req) {
@@ -205,7 +217,97 @@ const panel = createPlanPanel({
   },
 });
 
-panel.mount(document.querySelector<HTMLElement>('#app') ?? document.body);
+const host = document.querySelector<HTMLElement>('#app') ?? document.body;
+panel.mount(host);
+
+/* ------------------------------------------------------------------ */
+/* Autosave + the empty state                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * `?fresh=1` opts out of both halves of the session store: nothing is read back
+ * on open, nothing is written. The Playwright suites use it to get a cold app.
+ */
+const FRESH = new URLSearchParams(location.search).get('fresh') === '1';
+const persistence = createPersistence({ disabled: FRESH });
+
+/**
+ * Every history commit schedules a debounced write. The payload is a thunk, so
+ * a slider that commits fifty projects in a second serialises the *last* one,
+ * once, and grabs the thumbnail from a canvas that has settled.
+ */
+panel.store.onCommit(() => {
+  if (!docHash) return;
+  persistence.scheduleSave(docHash, () => {
+    const current = panel.store.project;
+    if (!current || !doc) return null;
+    return {
+      project: serializeProject(current, doc),
+      thumb: thumbnailFrom(panel.canvas),
+      pageSize: { width: doc.pageSize.width, height: doc.pageSize.height },
+      name: docName,
+    };
+  });
+});
+
+// A reload or a closed tab must not lose the last second of edits.
+window.addEventListener('pagehide', () => void persistence.flush());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') void persistence.flush();
+});
+
+const startPanel = createStartPanel({
+  onOpenFile(file) {
+    void (async () => {
+      startPanel.setStatus(`Opening ${file.name}…`);
+      try {
+        await openPdf(await file.arrayBuffer(), file.name);
+        startPanel.hide();
+      } catch (err) {
+        startPanel.setStatus(`Failed to open ${file.name}: ${String(err)}`);
+      }
+    })();
+  },
+  onResume(hash) {
+    void resumeSession(hash);
+  },
+  onClearAll() {
+    void (async () => {
+      await persistence.clearAll();
+      startPanel.setStatus('Cleared every saved session.');
+      await refreshStartPanel();
+    })();
+  },
+});
+host.appendChild(startPanel.el);
+onRecentPanelRequest(() => void refreshStartPanel({ show: true }));
+
+/** Re-read the session list and (re)paint the empty state. */
+async function refreshStartPanel(opts: { show?: boolean } = {}): Promise<SessionRecord[]> {
+  const [records, last] = await Promise.all([persistence.listRecent(), persistence.lastHash()]);
+  // Closeable only when there is a plan behind it to go back to.
+  if (opts.show || startPanel.visible) startPanel.show(records, last, doc !== null);
+  return records;
+}
+
+/** Reopen a stored PDF; `openPdf` finds its saved project by the same hash. */
+async function resumeSession(hash: string): Promise<void> {
+  const record = await persistence.loadSession(hash);
+  const bytes = await persistence.loadPdf(hash);
+  if (!bytes) {
+    startPanel.setStatus('That PDF is no longer stored — open the file again.');
+    await persistence.remove(hash);
+    await refreshStartPanel({ show: true });
+    return;
+  }
+  startPanel.setStatus(`Restoring ${record?.name ?? 'session'}…`);
+  try {
+    await openPdf(bytes, record?.name ?? 'document.pdf');
+    startPanel.hide();
+  } catch (err) {
+    startPanel.setStatus(`Could not restore that session: ${String(err)}`);
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* Loading                                                            */
@@ -214,11 +316,18 @@ panel.mount(document.querySelector<HTMLElement>('#app') ?? document.body);
 export async function openPdf(
   source: ArrayBuffer | string,
   label = 'document',
+  opts: { restore?: boolean } = {},
 ): Promise<PlanDocument> {
   configurePdfWorker();
   const t0 = performance.now();
   const bytes =
     typeof source === 'string' ? await (await fetch(source)).arrayBuffer() : source;
+  // pdf.js transfers the buffer to its worker, which detaches it — take the copy
+  // the session store will keep (and hash) *before* handing the bytes over.
+  const keep = bytes.slice(0);
+  const hash = await hashBytes(keep);
+  const savedJson = opts.restore === false ? null : await persistence.loadProject(hash);
+
   const loaded = await loadPlanDocument(bytes, PDFJS_ASSETS);
   timings.loadMs = performance.now() - t0;
 
@@ -230,16 +339,42 @@ export async function openPdf(
   document.body.dataset.ready = 'false';
 
   panel.setDocument(doc);
-  // `applyPresetById` builds the Project, pushes it into the store and asks for
-  // a repaint. If the preset id is unknown we still need *a* project.
-  project = panel.applyPresetById(DEFAULT_PRESET) ?? createProject(doc, label);
-  panel.setProject(project);
+
+  // A session saved for these exact bytes wins over the default preset. It is
+  // still re-keyed through `retargetProject`: the styles were written against
+  // *a* set of OCG ids, and pdf.js only promises those within one load.
+  let restored: Project | null = null;
+  if (savedJson) {
+    try {
+      restored = retargetProject(doc, parseProject(savedJson)).project;
+    } catch (err) {
+      console.warn('plan-render: saved session could not be restored', err);
+    }
+  }
+
+  if (restored) {
+    project = restored;
+    panel.setProject(restored);
+  } else {
+    // `applyPresetById` builds the Project, pushes it into the store and asks
+    // for a repaint. If the preset id is unknown we still need *a* project.
+    project = panel.applyPresetById(DEFAULT_PRESET) ?? createProject(doc, label);
+    panel.setProject(project);
+  }
+  // Whatever we landed on is the base state: there is nothing before an open.
+  panel.store.resetHistory(project);
   panel.fit();
+
+  docHash = hash;
+  docName = label;
+  void persistence.rememberDocument(hash, label, keep);
+  document.body.dataset.session = restored ? 'restored' : 'fresh';
 
   panel.setStatus(
     `${label} · ${doc.pageSize.width.toFixed(0)}×${doc.pageSize.height.toFixed(0)} pt · ` +
       `${doc.layers.length} layers · ${doc.items.length.toLocaleString()} items · ` +
-      `parsed in ${timings.loadMs.toFixed(0)} ms`,
+      `parsed in ${timings.loadMs.toFixed(0)} ms` +
+      (restored ? ' · restored your last session' : ''),
   );
   return doc;
 }
@@ -442,6 +577,34 @@ export interface PlanRenderApi {
   profileSync: boolean;
   /** Drop the per-layer raster + geometry caches (benchmarks). */
   clearCaches(): void;
+
+  /* --- history + session, for scripts/history-test.ts ----------------- */
+
+  /** Step back one undo entry and repaint. Resolves `false` at the bottom. */
+  undo(): Promise<boolean>;
+  /** Step forward one undo entry and repaint. */
+  redo(): Promise<boolean>;
+  /** Undo/redo availability and the labels behind the toolbar buttons. */
+  readonly history: {
+    canUndo: boolean;
+    canRedo: boolean;
+    index: number;
+    length: number;
+    undoLabel: string | null;
+    redoLabel: string | null;
+  };
+  /** Close the coalescing group, as a pointer-up would. */
+  sealHistory(): void;
+  /** Write any pending autosave now. */
+  saveNow(): Promise<void>;
+  /** Project JSON stored for the open document, or `null`. */
+  savedProject(): Promise<string | null>;
+  /** Recent sessions, newest first (thumbnails stripped — they are large). */
+  recentSessions(): Promise<{ hash: string; name: string; savedAt: number; hasThumb: boolean }[]>;
+  /** Wipe the session store. */
+  clearSessions(): Promise<void>;
+  /** `'restored'` when the open document came back from a saved session. */
+  readonly sessionState: string;
 }
 
 const api: PlanRenderApi = {
@@ -501,6 +664,52 @@ const api: PlanRenderApi = {
   clearCaches() {
     renderer?.clearLayerCache();
   },
+
+  async undo() {
+    const moved = panel.store.undo();
+    if (moved) await renderNow();
+    return moved;
+  },
+
+  async redo() {
+    const moved = panel.store.redo();
+    if (moved) await renderNow();
+    return moved;
+  },
+
+  get history() {
+    return panel.store.history;
+  },
+
+  sealHistory() {
+    panel.store.sealHistory();
+  },
+
+  async saveNow() {
+    await persistence.flush();
+  },
+
+  async savedProject() {
+    return docHash ? await persistence.loadProject(docHash) : null;
+  },
+
+  async recentSessions() {
+    const records = await persistence.listRecent();
+    return records.map((r) => ({
+      hash: r.hash,
+      name: r.name,
+      savedAt: r.savedAt,
+      hasThumb: r.thumb !== null,
+    }));
+  },
+
+  async clearSessions() {
+    await persistence.clearAll();
+  },
+
+  get sessionState() {
+    return document.body.dataset.session ?? 'none';
+  },
 };
 
 async function blobToDataUrl(blob: Blob): Promise<string> {
@@ -541,4 +750,7 @@ if (wantsSample()) {
     panel.setStatus(`Failed to load ${SAMPLE_URL}: ${String(err)}`);
     console.error(err);
   });
+} else {
+  // Nothing to load: show the empty state, with whatever sessions survive.
+  void refreshStartPanel({ show: true });
 }

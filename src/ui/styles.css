@@ -941,3 +941,284 @@
   background-repeat: no-repeat;
   background-position: center;
 }
+
+/* ------------------------------------------------------------------ */
+/* Undo / redo                                                         */
+/* ------------------------------------------------------------------ */
+
+.pr-history-group {
+  gap: 2px;
+}
+
+.pr-history-group .pr-btn-icon {
+  padding: 0 6px;
+}
+
+/* A disabled undo button must read as "nothing back there", not as a control
+   waiting to be clicked — but it stays in the bar so the row never reflows. */
+.pr-app .pr-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+  pointer-events: none;
+}
+
+.pr-history-icon {
+  display: block;
+}
+
+.pr-btn-text {
+  font-size: 11px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Empty state / start panel                                           */
+/* ------------------------------------------------------------------ */
+
+/* Sits outside `.pr-app`, so it carries its own palette rather than
+   inheriting the panel's custom properties. */
+.pr-start {
+  --s-bg: rgba(15, 16, 18, 0.94);
+  --s-panel: #1b1d20;
+  --s-panel-2: #212429;
+  --s-line: #2c3036;
+  --s-text: #dcdfe4;
+  --s-text-dim: #8f959e;
+  --s-accent: #7fb069;
+
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow: auto;
+  background: var(--s-bg);
+  backdrop-filter: blur(3px);
+  color: var(--s-text);
+  font: 12px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.pr-start[hidden] {
+  display: none;
+}
+
+.pr-start *,
+.pr-start *::before,
+.pr-start *::after {
+  box-sizing: border-box;
+}
+
+.pr-start-card {
+  width: min(620px, 100%);
+  padding: 26px 26px 20px;
+  background: linear-gradient(180deg, #212429, var(--s-panel));
+  border: 1px solid var(--s-line);
+  border-radius: 10px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+.pr-start-title {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.pr-start-lede {
+  margin: 6px 0 18px;
+  max-width: 46ch;
+  color: var(--s-text-dim);
+}
+
+.pr-start-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+
+.pr-start-actions .pr-btn {
+  height: 30px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #24272c;
+  color: var(--s-text);
+  border: 1px solid #33383f;
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.pr-start-actions .pr-btn:hover {
+  background: #2a2e34;
+}
+
+.pr-start-actions .pr-btn-accent {
+  background: linear-gradient(180deg, #79a866, #5d8b4c);
+  border-color: #4c7440;
+  color: #f2f6ef;
+  font-weight: 600;
+}
+
+.pr-start-subhead {
+  margin-bottom: 8px;
+  color: var(--s-text-dim);
+  font-size: 10.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.pr-start-subhead[hidden] {
+  display: none;
+}
+
+/* Cards, not rows: the thumbnail of the last render is the fastest way to
+   recognise which plan a session belongs to. */
+.pr-start-recent {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.pr-start-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  background: var(--s-panel-2);
+  border: 1px solid var(--s-line);
+  border-radius: 7px;
+  overflow: hidden;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pr-start-item:hover {
+  border-color: #414750;
+  background: #262a30;
+}
+
+.pr-start-item.is-last {
+  border-color: var(--s-accent);
+}
+
+.pr-start-thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  background: #16181b;
+  border-bottom: 1px solid var(--s-line);
+}
+
+.pr-start-thumb.is-blank {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #3f454d;
+  font-size: 22px;
+}
+
+.pr-start-meta {
+  display: block;
+  padding: 7px 9px 8px;
+  min-width: 0;
+}
+
+.pr-start-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.pr-start-when {
+  display: block;
+  color: var(--s-text-dim);
+  font-size: 11px;
+}
+
+.pr-start-empty {
+  margin: 0;
+  color: var(--s-text-dim);
+}
+
+.pr-start-empty[hidden] {
+  display: none;
+}
+
+.pr-start-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid var(--s-line);
+}
+
+.pr-start-clear {
+  height: 24px;
+  padding: 0 9px;
+  background: transparent;
+  border: 1px solid var(--s-line);
+  border-radius: 5px;
+  color: var(--s-text-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.pr-start-clear:hover {
+  color: var(--s-text);
+  border-color: #414750;
+}
+
+/* Two-step destructive action: the second click is the one that deletes. */
+.pr-start-clear.is-armed {
+  color: #e8907c;
+  border-color: #7a4033;
+  background: rgba(122, 64, 51, 0.18);
+}
+
+.pr-start-status {
+  margin: 0;
+  color: var(--s-text-dim);
+  font-size: 11px;
+}
+
+.pr-start-card {
+  position: relative;
+}
+
+/* Only present when a plan is already open behind the overlay. */
+.pr-start-close {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: var(--s-text-dim);
+  font: inherit;
+  font-size: 19px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pr-start-close:hover {
+  background: #2a2e34;
+  color: var(--s-text);
+}
+
+.pr-start-close[hidden] {
+  display: none;
+}
