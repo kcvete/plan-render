@@ -55,7 +55,10 @@ export const moody: Preset = {
     grain: 0.05,
     seed: 11,
   },
-  post: { exposure: 0.02, contrast: 0.07, saturation: 0.02, temperature: 0.02 },
+  // Faintly lifted and cooled rather than warmed: measured against
+  // ref-final.png the plate was running ~15 points low on blue, which is what
+  // reads as 'olive' where STYLE-NOTE asks for 'sage'.
+  post: { exposure: 0.04, contrast: 0.06, saturation: -0.03, temperature: -0.02 },
 
   // Clip the plate to the site boundary.
   //
@@ -65,11 +68,19 @@ export const moody: Preset = {
   // canopies wherever a belt polygon reaches. The reference render is a *plate*:
   // everything areal is cut to `območje` and the shape floats on white.
   //
-  // `affectsLayers` is an explicit list rather than `'fills'` for two reasons.
-  // `skica` carries all 144 labels — including the "M 1:500" scale note, which
-  // sits well outside the boundary — and clipping a pass clips its text with it.
-  // And `vegetacija` is deliberately left out so canopies may overhang the edge,
-  // which is exactly what the reference does.
+  // `affectsLayers` is an explicit list rather than `'fills'` because `'fills'`
+  // only catches passes that lay down an *area* — it would leave the road
+  // buffers, the contour polylines and the base sketch's linework running off
+  // across the paper, which is the one thing the reference plate never does.
+  // The list is therefore every layer except `vegetacija`, which is left out on
+  // purpose so canopies may overhang the edge exactly as the reference's do.
+  //
+  // `skica` is clipped along with the rest, and that takes its text with it —
+  // deliberately. The 144 runs it carries are the on-plan labels (all inside the
+  // site) plus the contour spot-heights and the "M 1:500" note, and those last
+  // two scatter across the empty paper where the legend and scale bar live. The
+  // scale bar prints the ratio itself, so nothing is lost and the margins come
+  // back clean.
   //
   // The site shadow replaces the drop shadow `območje` used to carry: that one
   // was cast by one layer, sat under only the layers above it, and — now that
@@ -87,9 +98,14 @@ export const moody: Preset = {
     affectsLayers: [
       'območje',
       'skica hatchi',
+      'skica',
       'Ceste_obm_Buffer',
       'plastnice1m',
       'vodotoki',
+      'suhozidi',
+      'suhozidi_kartirani',
+      'objekti',
+      'KN_SLO_STAVBE__ExportFeature',
     ],
     // Deliberately bigger than the drop shadow it replaces. That one was cast
     // by a layer at 4 × 9 pt and blur 17, which on a 3370 pt sheet is a hairline
@@ -140,7 +156,9 @@ export const moody: Preset = {
       fill: {
         mode: 'texture',
         textureId: 'sage',
-        color: '#8f9f70',
+        // STYLE-NOTE's base sage is #9aa882; the tint below lands the tile a
+        // shade under it once the layer grain and the two washes are on top.
+        color: '#96a67c',
         tint: 0.42,
         // 614 pt per tile edge, not 179. The `sage` recipe carries real
         // low-frequency structure now, and a tile that repeats fourteen times
@@ -475,12 +493,16 @@ export const moody: Preset = {
           style: {
             fillOverride: 'source',
             fill: { mode: 'none' },
+            // STYLE-NOTE calls for readable "light sandy" paths, and at 2.6 pt /
+            // 0.9 over the mottled sage these were losing to the ground: the
+            // access network is a thing the plan is *about*, so it is carried a
+            // shade lighter and half a point wider than the linework around it.
             stroke: {
               enabled: true,
               mode: 'color',
-              color: '#d3c7a2',
-              width: 2.6,
-              opacity: 0.9,
+              color: '#dccfa6',
+              width: 3.2,
+              opacity: 0.95,
               useSourceWidth: false,
             },
             effects: { feather: 0 },
@@ -665,7 +687,54 @@ export const moody: Preset = {
   annotations: {
     north: { enabled: true, style: 'needle' },
     scaleBar: { enabled: true },
-    legend: { enabled: true, title: 'Legend' },
+    // A legend is a reader's key, not a layer dump. Left to itself
+    // `legendEntries` emits one row per painting pass — fifteen of them here,
+    // half named in CAD shorthand (`KN_SLO_STAVBE__ExportFeature`,
+    // `skica hatchi`) and several carrying a wash so faint the swatch reads as
+    // blank paper. So the rows that describe a *material* are renamed in plain
+    // language and the rest are switched off, which also drops the block to one
+    // column of eight.
+    //
+    // Keys are layer names here (`applyPreset` re-keys them onto this
+    // document's OCG ids); `name#ruleId` addresses one colour sub-rule.
+    legend: {
+      enabled: true,
+      title: 'Legend',
+      columns: 1,
+      columnWidth: 300,
+      labels: {
+        'območje': 'Meadow / site',
+        'skica hatchi#sh-forest': 'Tree belt',
+        'skica hatchi#sh-sage': 'Grassland',
+        'vegetacija': 'Individual trees',
+        'skica#sk-water': 'Water',
+        'plastnice1m': 'Contours (1 m)',
+        'Ceste_obm_Buffer': 'Access roads',
+        'objekti': 'Buildings',
+      },
+      hidden: [
+        // Base passes that only carry a pale wash or the source linework —
+        // their swatch is indistinguishable from the paper.
+        'skica hatchi',
+        'skica',
+        'skica hatchi#sh-hatch',
+        'skica#sk-orange',
+        // Stream centrelines: hairlines at this scale, and `sk-water` already
+        // stands for everything blue on the sheet — as does `sh-water`, which
+        // matches nothing in this sample but would still claim a row.
+        'vodotoki',
+        'vodotoki#vt-water',
+        'skica hatchi#sh-water',
+        // The long buffers are the same access roads as the base pass, drawn as
+        // a stroke rather than a corridor; one "Access roads" row covers both.
+        'Ceste_obm_Buffer#cb-long',
+        // Dry-stone walls and the cadastral building outlines duplicate
+        // `objekti` visually; two near-white swatches say nothing.
+        'suhozidi',
+        'suhozidi_kartirani',
+        'KN_SLO_STAVBE__ExportFeature',
+      ],
+    },
   },
 };
 

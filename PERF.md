@@ -298,3 +298,40 @@ strictly needs — memory, not quality, and the 512² cap still bounds it.
   at 150 dpi). See `MAX_IMAGE_PX` in `src/export/dxfExport.ts`: the raster is
   now recovered a band at a time, which trades that time for a peak that is
   actually the ~320 MB the cap claims rather than ~670 MB.
+
+## After the five-branch merge (2026-08-22)
+
+The clip + hatch, imported-assets, history and annotation branches merged onto
+the tuned baseline above, then the Moody preset re-tuned so the plate is cut to
+the site boundary. Same script and machine (`npx tsx scripts/perf.ts --gpu`,
+1680×1050 @dpr 1, Moody).
+
+| metric (GPU @1×) | target (previous section) | after the merge |
+| --- | --- | --- |
+| full frame, same view, caches warm | 16 / 17 / 21 ms | **14 / 15 / 20 ms** |
+| full frame, cold (caches cleared) | 114 / 118 / 132 ms | 100 / 111 / 112 ms |
+| slider drag: frames / worst stall | 12 / 21–23 ms | 12 / 29–30 ms |
+| pan (20 moves): wall / worst stall | 774–820 ms / 68–85 ms | 878 ms / 79 ms |
+| zoom: quiet settle after the crisp frame | 23 / 24 / 28 ms | 24 ms |
+
+The warm frame did not regress despite every pass now being clipped, and the
+reason is worth recording: **a clipped pass is a buffered pass**, and a buffered
+pass is exactly what the raster cache serves. Moody's `affectsLayers` names ten
+of the eleven layers, so all but `vegetacija` are promoted into the cache and
+the warm frame is seventeen `drawImage` calls plus the grade — the per-stage
+breakdown shows `paint 0` on every row. The clip mask itself is cut once per
+tile and shared by every pass on it (`clipMaskEntry`), so it is not seventeen
+masks either.
+
+What did get slower is the **slider drag** (21–23 → 29–30 ms worst stall). A
+drag edits one layer, and that layer's raster is now a clipped one: the mask has
+to be re-applied to the pass after its effects on every frame the style changes.
+It is still well inside a frame budget at input rate, and no stall exceeded
+100 ms.
+
+The **cold frame is unchanged to slightly better** (114–132 → 100–112 ms).
+Building the mask costs one extra full-viewport rasterise, and clipping removes
+roughly as much painting as it adds — everything outside the boundary is still
+drawn, but into a buffer that is then masked, and the layers that used to run
+edge to edge (the 43k hatch strokes, the contours) no longer pay for the paper
+beyond the plate at composite time.

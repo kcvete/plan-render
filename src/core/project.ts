@@ -994,6 +994,32 @@ function passCounts(doc: PlanDocument, layerId: string, style: LayerStyle): Map<
  * One row per visible layer / colour rule that actually paints, in paint order
  * (back to front — ground first, buildings last, which is how a plan reads).
  */
+/**
+ * Re-key a preset's legend map from layer *names* onto this document's ids.
+ *
+ * A preset writes `"vegetacija"` or `"skica hatchi#sh-forest"`; a legend row is
+ * keyed `"213R"` / `"213R|#sh-forest"`. A key that matches no layer name is kept
+ * as-is — that is either an id already (a project reloaded from JSON) or a name
+ * this PDF does not carry, and dropping it would silently lose the user's label.
+ */
+function rekeyLegendKeys(
+  doc: PlanDocument,
+  map: Record<string, string>,
+): Record<string, string> {
+  const idsByName = new Map<string, string>();
+  for (const l of doc.layers) if (!idsByName.has(key(l.name))) idsByName.set(key(l.name), l.id);
+  const out: Record<string, string> = {};
+  for (const [raw, value] of Object.entries(map)) {
+    const hash = raw.lastIndexOf('#');
+    const who = hash > 0 ? raw.slice(0, hash) : raw;
+    const rule = hash > 0 ? raw.slice(hash + 1) : null;
+    // `layerId|#ruleId` is the id form and must not be split on its own '#'.
+    const id = who.endsWith('|') ? null : (idsByName.get(key(who)) ?? null);
+    out[id ? (rule ? `${id}|#${rule}` : id) : raw] = value;
+  }
+  return out;
+}
+
 export function legendEntries(doc: PlanDocument, project: Project): LegendEntry[] {
   const settings = resolveAnnotations(project, doc.pageSize).legend;
   const hidden = new Set(settings.hidden);
@@ -1052,6 +1078,25 @@ export function applyPreset(doc: PlanDocument, preset: Preset): Project {
     mergeStyle(defaultAnnotations(doc.pageSize), preset.annotations),
     doc.pageSize,
   );
+  // A legend row is keyed by OCG id (`layerId`, or `layerId|#ruleId`), and a
+  // preset cannot know those — ids are per-document. So a preset writes its
+  // `labels` / `hidden` keys as layer *names* (`"vegetacija"`,
+  // `"skica hatchi#sh-forest"`) and they are re-keyed here, the same way
+  // `preset.layers` and `preset.clip.layerName` are. Keys that already look
+  // like ids are passed through untouched, which is what keeps a project
+  // round-tripped through JSON working.
+  if (preset.annotations?.legend) {
+    project.annotations.legend = {
+      ...project.annotations.legend,
+      labels: rekeyLegendKeys(doc, project.annotations.legend.labels),
+      hidden: Object.keys(
+        rekeyLegendKeys(
+          doc,
+          Object.fromEntries(project.annotations.legend.hidden.map((k) => [k, ''])),
+        ),
+      ),
+    };
+  }
 
   if (preset.clip) {
     // A preset is a module-level constant, so this has to come back as owned

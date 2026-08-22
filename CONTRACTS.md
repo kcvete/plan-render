@@ -265,6 +265,25 @@ deep; arrays replace wholesale. Import/export of a *concrete* project uses
 `serializeProject` / `parseProject` (fills in every omitted field, throws on a
 bad `version`).
 
+**Everything a preset names a layer by is a name, including the furniture.**
+`preset.clip.layerName` resolves through `resolveClipLayer`, and — since the
+five-branch merge — `preset.annotations.legend.labels` / `.hidden` are re-keyed
+by `applyPreset` too. A legend row's real key is `layerId` or
+`layerId|#ruleId`, which a preset cannot know; write it as `"vegetacija"` or
+`"skica hatchi#sh-forest"` and it is translated onto this document's OCG ids. A
+key matching no layer name is passed through untouched, so a concrete project
+reloaded from JSON (whose keys are already ids) still works.
+
+```ts
+annotations: {
+  legend: {
+    enabled: true,
+    labels: { 'vegetacija': 'Individual trees', 'skica hatchi#sh-forest': 'Tree belt' },
+    hidden: ['vodotoki', 'skica#sk-orange'],
+  },
+},
+```
+
 ---
 
 ## 5. Renderer contract (`src/engine/*`)
