@@ -250,6 +250,7 @@
 /* ------------------------------------------------------------------ */
 
 .pr-main {
+  position: relative;
   display: grid;
   grid-template-columns: 244px minmax(0, 1fr) 316px;
   min-height: 0;
@@ -1305,3 +1306,140 @@
 /* The Page tab's readouts ("1 pt = 0.176 m · page is 594 m across") are full
    sentences, not the one-line subtitles `.pr-hint` is otherwise used for. */
 .pr-row-wide .pr-hint { white-space: normal; }
+
+/* ------------------------------------------------------------------ */
+/* Text-label tool + keyboard cheat sheet                              */
+/* ------------------------------------------------------------------ */
+
+/* Armed label tool: the plan is a target, not something to drag. */
+.pr-stage.is-labelling { cursor: crosshair; }
+
+.pr-hud-btn.is-active {
+  background: var(--pr-accent);
+  color: #fff;
+}
+
+/* The `?` overlay. Fixed rather than absolute so it is centred on the window
+   whatever the panel layout is doing, and it sits above the modal backdrop's
+   z-index so `?` works while a texture-import dialog is open. */
+.pr-shortcuts {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(8 10 13 / 62%);
+}
+
+.pr-shortcuts-card {
+  min-width: 320px;
+  max-width: 460px;
+  max-height: 80vh;
+  overflow: auto;
+  padding: 18px 20px;
+  border: 1px solid var(--pr-line);
+  border-radius: 10px;
+  background: var(--pr-panel);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 45%);
+}
+
+.pr-shortcuts-title {
+  margin-bottom: 12px;
+  color: var(--pr-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pr-shortcuts-row {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.pr-shortcuts-key {
+  color: var(--pr-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.pr-shortcuts-what { color: var(--pr-text-dim); font-size: 12px; }
+
+.pr-shortcuts-hint {
+  margin-top: 12px;
+  color: var(--pr-text-dim);
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+/* A layer-less PDF opened under a styling preset renders blank; the banner is
+   the one place that says so, so it has to outrank the canvas but not the
+   modals. */
+.pr-hint-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, 90%);
+  padding: 9px 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--pr-line);
+  border-radius: 8px;
+  background: var(--pr-panel);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 35%);
+  color: var(--pr-text-dim);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pr-hint-banner-close {
+  flex: none;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--pr-text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.pr-hint-banner-close:hover { background: #2c3037; color: var(--pr-text); }
+
+/* --- text label rows in the Page tab ------------------------------- */
+
+.pr-label-list { display: flex; flex-direction: column; gap: 3px; width: 100%; }
+
+.pr-label-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.pr-label-row.is-selected { border-color: var(--pr-accent); background: #22262d; }
+
+.pr-label-row-text {
+  overflow: hidden;
+  color: var(--pr-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pr-label-editor { display: flex; flex-direction: column; }
+
+.pr-btn-danger {
+  border-color: var(--pr-danger);
+  color: var(--pr-danger);
+}
+
+.pr-btn-danger:hover { background: var(--pr-danger); color: #fff; }

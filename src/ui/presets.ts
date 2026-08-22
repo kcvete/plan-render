@@ -1128,19 +1128,62 @@ export const flat: Preset = {
 };
 
 /* ------------------------------------------------------------------ */
+/* Original — the PDF as the file draws it                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The plan exactly as the CAD file draws it: every layer keeps its own fills and
+ * its own stroke colours and widths, on white paper, with no textures, no
+ * effects, no symbols, no clip and no grade.
+ *
+ * There is deliberately nothing to write down. `applyPreset(doc, original)`
+ * reduces to `createProject(doc, name)`, and *those* defaults are the
+ * source-faithful ones — `fill.mode: 'none'` means "use the item's own PDF
+ * fill", `stroke.useSourceWidth` is on, `stroke.color` is still the
+ * `DEFAULT_STROKE_COLOR` sentinel that `resolveStrokeMode` reads as "keep the
+ * source colour", `symbols.mode` is `'none'`, the background is white and the
+ * post grade is the identity. An empty {@link Preset} therefore *is* the
+ * feature; expressing it that way, rather than special-casing the id in
+ * `applyPresetById`, keeps every entry point — the dropdown, "Open without
+ * preset", `api.applyPreset('original')`, `?preset=original`, and the fallback
+ * for a PDF with no OCG layers — on one path.
+ */
+export const original: Preset = {
+  name: 'Original (no styling)',
+  layers: {},
+};
+
+/* ------------------------------------------------------------------ */
 /* Registry                                                            */
 /* ------------------------------------------------------------------ */
 
-export const presets: Record<string, Preset> = { moody, blueprint, paper, flat, night };
+export const presets: Record<string, Preset> = {
+  original,
+  moody,
+  blueprint,
+  paper,
+  flat,
+  night,
+};
 
-/** `[id, label]` pairs for the preset dropdown, in menu order. */
+/**
+ * `[id, label]` pairs for the preset dropdown, in menu order — also the order
+ * the `1`…`9` shortcuts and "Export all presets" walk.
+ *
+ * `original` is first because it is the answer to "what does this file actually
+ * look like?", which is the question a user asks before they style anything.
+ */
 export const presetOptions: readonly (readonly [string, string])[] = [
+  ['original', original.name],
   ['moody', moody.name],
   ['blueprint', blueprint.name],
   ['paper', paper.name],
   ['flat', flat.name],
   ['night', night.name],
 ];
+
+/** The id that applies no styling at all. See {@link original}. */
+export const NO_STYLING_PRESET = 'original';
 
 export function presetById(id: string): Preset | null {
   return presets[id] ?? null;

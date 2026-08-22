@@ -158,6 +158,32 @@ export function peekTexture(req: TextureRequest): ImageBitmap | null {
 const readyTextures = new WeakMap<Promise<ImageBitmap>, ImageBitmap>();
 const readySprites = new WeakMap<Promise<TreeSprite[]>, TreeSprite[]>();
 
+/**
+ * Has *this exact request* already been generated?
+ *
+ * The stale-asset loop in `renderer.prepare` needs a termination condition, and
+ * "the bitmap I got back is `req.size` wide" is not one. A provider is only
+ * asked for a size; nothing in the contract promises it hands that size back,
+ * and two implementations already do not — an imported tile is stored at ≤1024
+ * (`assets/imported.ts`) and a recipe rounds to a power of two. Ask an unlucky
+ * provider for a size it will not produce and the render asks again the moment
+ * the "exact" asset lands, forever: repaint, still not `size`, repaint.
+ *
+ * So the question is asked about the *cache*, not about the pixels. Once the
+ * exact key has resolved there is nothing better to wait for, whatever width it
+ * came back at, and the loop ends after one repaint by construction.
+ */
+export function textureReady(req: TextureRequest): boolean {
+  const entry = textureCache.peek(`${req.kind}|${req.seed}|${req.size}|${req.color ?? ''}`);
+  return entry !== undefined && readyTextures.has(entry);
+}
+
+/** Sprite-set analogue of {@link textureReady}. */
+export function treeSpritesReady(req: SpriteRequest): boolean {
+  const entry = spriteCache.peek(`${req.set}|${req.seed}|${req.size}|${req.count}`);
+  return entry !== undefined && readySprites.has(entry);
+}
+
 /** Sprite-set analogue of {@link peekTexture}: any ready resolution, closest first. */
 export function peekTreeSprites(req: SpriteRequest): TreeSprite[] | null {
   const prefix = `${req.set}|${req.seed}|`;

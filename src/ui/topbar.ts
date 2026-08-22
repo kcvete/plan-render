@@ -37,11 +37,28 @@ export interface DxfExportRequest {
   imageDpi: number;
 }
 
+/** What "Open PDF" should do with the file the picker returns. */
+export interface OpenFileOptions {
+  /**
+   * Which styling the document opens with: a preset id, or `null` for "no
+   * styling at all" — the plan as the file draws it (see `presets.original`).
+   * Omitted means the app's default preset.
+   */
+  preset?: string | null;
+}
+
 export interface TopBarCallbacks {
-  onOpenFile(file: File): void;
+  onOpenFile(file: File, opts?: OpenFileOptions): void;
   onPreset(presetId: string): void;
   onImport(project: Project): void;
   onExportPng(dpi: ExportDpi): void;
+  /**
+   * A different page of a multi-page PDF was picked (1-based). Optional —
+   * without it the page picker stays hidden, because nothing could act on it.
+   */
+  onPageChange?(page: number): void;
+  /** Export every built-in preset at `dpi` as one zip. Optional. */
+  onExportAll?(dpi: ExportDpi): void;
   /**
    * Optional override for the layered-PDF export. When it is absent the top bar
    * runs the export itself: unlike the PNG path it needs nothing from the app
@@ -86,20 +103,85 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     attrs: { type: 'file', accept: 'application/pdf,.pdf' },
   });
   fileInput.hidden = true;
+  /**
+   * Which styling the pending file picker should hand back. One `<input>`
+   * serves both open buttons; set immediately before `.click()` and read when
+   * the browser reports the choice.
+   */
+  let pendingOpen: OpenFileOptions | undefined;
   disposers.push(
     on(fileInput, 'change', () => {
       const file = fileInput.files?.[0];
-      if (file) cb.onOpenFile(file);
+      const opts = pendingOpen;
+      pendingOpen = undefined;
+      if (file) cb.onOpenFile(file, opts);
       fileInput.value = '';
     }),
   );
+  const pickFile = (opts?: OpenFileOptions): void => {
+    pendingOpen = opts;
+    fileInput.click();
+  };
   const openBtn = el(
     'button',
     { class: 'pr-btn pr-btn-primary', attrs: { type: 'button' } },
     icon('folder'),
     el('span', { text: 'Open PDF' }),
   );
-  disposers.push(on(openBtn, 'click', () => fileInput.click()));
+  disposers.push(on(openBtn, 'click', () => pickFile()));
+
+  /*
+   * Sibling of the main button: the same picker, but the document arrives at
+   * its source colours instead of under the default preset.
+   *
+   * This is the escape hatch for a PDF that has no optional-content layers at
+   * all. Every preset is written against CAD layer *names*, so on a layer-less
+   * file the `'*'` entry ("nothing paints") is the only rule that matches and
+   * the sheet comes out blank — which looked like a broken render rather than a
+   * wrong choice of preset. `main.ts` also detects that case and falls back on
+   * its own, with a banner; this is the deliberate version of the same thing.
+   */
+  const openRawBtn = el(
+    'button',
+    {
+      class: 'pr-btn pr-btn-icon pr-open-raw',
+      attrs: {
+        type: 'button',
+        title: 'Open a PDF without a preset — the plan exactly as the file draws it',
+      },
+    },
+    el('span', { class: 'pr-btn-text', text: 'No preset' }),
+  );
+  disposers.push(on(openRawBtn, 'click', () => pickFile({ preset: null })));
+
+  /* --- page picker ---------------------------------------------------- */
+  // Only meaningful for a multi-page PDF, so it hides itself for the common
+  // single-sheet plan rather than sitting there with one dead option in it.
+  const pageSelect = el('select', {
+    class: 'pr-select',
+    attrs: { title: 'Page of the open PDF. Styles are kept across a page switch.' },
+  });
+  const pageWrap = el('div', { class: 'pr-topbar-group pr-page-group' }, pageSelect);
+  pageWrap.hidden = true;
+  disposers.push(on(pageSelect, 'change', () => cb.onPageChange?.(Number(pageSelect.value))));
+
+  /** Rebuild the option list only when the page count actually changed. */
+  function updatePageSelect(): void {
+    const { pageCount, pageIndex } = store.get();
+    const show = cb.onPageChange !== undefined && pageCount > 1;
+    pageWrap.hidden = !show;
+    if (!show) {
+      pageSelect.replaceChildren();
+      return;
+    }
+    if (pageSelect.options.length !== pageCount) {
+      pageSelect.replaceChildren();
+      for (let i = 1; i <= pageCount; i++) {
+        pageSelect.appendChild(el('option', { text: `Page ${i}/${pageCount}`, attrs: { value: i } }));
+      }
+    }
+    pageSelect.value = String(pageIndex);
+  }
 
   const recentBtn = el(
     'button',
@@ -283,12 +365,29 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
   );
   const exportBtn = el(
     'button',
-    { class: 'pr-btn pr-btn-accent', attrs: { type: 'button' } },
+    { class: 'pr-btn pr-btn-accent', attrs: { type: 'button', title: 'Export PNG (E)' } },
     icon('image'),
     el('span', { text: 'Export PNG' }),
   );
   disposers.push(
     on(exportBtn, 'click', () => cb.onExportPng(Number(dpiSelect.value) as ExportDpi)),
+  );
+  // Batch export: same dpi, one PNG per built-in preset, in one zip. Secondary
+  // styling — it must not compete with the primary Export PNG next to it.
+  const exportAllBtn = el(
+    'button',
+    {
+      class: 'pr-btn',
+      attrs: {
+        type: 'button',
+        title: 'Render every built-in preset at this resolution and save them as one zip',
+      },
+    },
+    el('span', { text: 'All presets' }),
+  );
+  exportAllBtn.hidden = cb.onExportAll === undefined;
+  disposers.push(
+    on(exportAllBtn, 'click', () => cb.onExportAll?.(Number(dpiSelect.value) as ExportDpi)),
   );
 
   /* --- layered PDF export --------------------------------------------- */
@@ -536,7 +635,8 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       el('span', { class: 'pr-logo', text: '◳' }),
       el('span', { class: 'pr-title', text: 'Plan Render' }),
     ),
-    el('div', { class: 'pr-topbar-group' }, openBtn, recentBtn, docLabel),
+    el('div', { class: 'pr-topbar-group' }, openBtn, openRawBtn, recentBtn, docLabel),
+    pageWrap,
     el('div', { class: 'pr-topbar-group pr-history-group' }, undoBtn, redoBtn),
     status,
     el('div', { class: 'pr-spacer' }),
@@ -554,6 +654,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       { class: 'pr-topbar-group' },
       dpiSelect,
       exportBtn,
+      exportAllBtn,
       sizeHint,
     ),
     el('div', { class: 'pr-topbar-group' }, pdfDpiSelect, exportPdfBtn),
@@ -583,6 +684,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
           : 'no document';
         updateSizeHint();
         updateDxfHint();
+        updatePageSelect();
       } else if (event === 'project') {
         syncScaleSelect();
       } else if (event === 'ui') {
@@ -590,6 +692,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
         dpiSelect.value = String(state.dpi);
         updateSizeHint();
         updateDxfHint();
+        updatePageSelect();
       } else if (event === 'status') {
         status.textContent = state.status;
         progress.hidden = !state.busy;

@@ -20,6 +20,14 @@ npm run dev
 | `npm run build` | typecheck + production build |
 | `npm run dump-layers` | per-layer item counts and colours for `samples/tloris.pdf` |
 | `npm run screenshot` | boots vite + chromium, writes `out/demo.png` |
+| `npm run test:engine` | engine assertions (paint, tiling, effects, 200 dpi export) |
+| `npm run test:ui` | shortcuts, the Original preset, label placement, multi-page → `out/port/` |
+| `npm run tile-blur` | tiled vs single-canvas delta at 200 dpi → `out/tile-blur/` |
+
+The app boots on `?sample=1`; add `?preset=<id>` to choose the styling it opens
+with (`original` = the plan exactly as the PDF draws it), `?page=<n>` for a
+sheet of a multi-page file, and `?fresh=1` to ignore the saved session.
+Press `?` in the app for the keyboard shortcuts.
 
 **[`CONTRACTS.md`](CONTRACTS.md)** is the module map: who owns what, the exact
 interfaces (normative copy in `src/types.ts`), and the verified facts about the

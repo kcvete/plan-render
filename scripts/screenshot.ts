@@ -15,7 +15,8 @@
  *   out/ui.png           a full-page screenshot of the app chrome
  */
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
@@ -44,6 +45,22 @@ function parseArgs(argv: string[]): Args {
     bench: argv.includes('--bench'),
     benchDpi: Number(get('bench-dpi') ?? '200'),
   };
+}
+
+/** Directories Vite must be allowed to serve so `pdf.worker.mjs` resolves. */
+function nodeModulesRoots(): string[] {
+  const roots = new Set<string>();
+  try {
+    const require_ = createRequire(import.meta.url);
+    const entry = require_.resolve('pdfjs-dist/build/pdf.mjs');
+    const idx = entry.lastIndexOf(`${sep}node_modules${sep}`);
+    if (idx >= 0) roots.add(entry.slice(0, idx + `${sep}node_modules`.length));
+  } catch {
+    /* fall through to the ancestor walk */
+  }
+  // A worktree at `<repo>/.claude/worktrees/<name>` shares `<repo>/node_modules`.
+  for (const up of ['..', '../..', '../../..']) roots.add(resolve(projectRoot, up));
+  return [...roots];
 }
 
 async function writeDataUrl(dataUrl: string, outPath: string): Promise<number> {
@@ -94,7 +111,15 @@ async function main(): Promise<void> {
   let browser: Browser | null = null;
 
   try {
-    server = await createServer({ root: projectRoot, server: { port: 0 }, logLevel: 'warn' });
+    server = await createServer({
+      root: projectRoot,
+      // pdf.js' worker is pulled in by URL, and in a git worktree `node_modules`
+      // lives outside the Vite root — allow wherever it actually resolved to.
+      // Same fix `scripts/engine-test.ts` already carries; without it the app
+      // never finishes loading and the harness times out after five minutes.
+      server: { port: 0, fs: { allow: [projectRoot, ...nodeModulesRoots()] } },
+      logLevel: 'warn',
+    });
     await server.listen();
     const url = server.resolvedUrls?.local[0];
     if (!url) throw new Error('vite did not report a local URL');

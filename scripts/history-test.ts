@@ -23,13 +23,30 @@
  * several `input` events (the drag) followed by one `change` (pointer up). That
  * is what exercises the 400 ms coalescing window rather than bypassing it.
  */
-import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import { History } from '../src/ui/history.ts';
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+/** Directories Vite must be allowed to serve so `pdf.worker.mjs` resolves. */
+function nodeModulesRoots(): string[] {
+  const roots = new Set<string>();
+  try {
+    const require_ = createRequire(import.meta.url);
+    const entry = require_.resolve('pdfjs-dist/build/pdf.mjs');
+    const idx = entry.lastIndexOf(`${sep}node_modules${sep}`);
+    if (idx >= 0) roots.add(entry.slice(0, idx + `${sep}node_modules`.length));
+  } catch {
+    /* fall through to the ancestor walk */
+  }
+  // A worktree at `<repo>/.claude/worktrees/<name>` shares `<repo>/node_modules`.
+  for (const up of ['..', '../..', '../../..']) roots.add(resolve(projectRoot, up));
+  return [...roots];
+}
 
 /** Export resolution for the pixel comparisons — small enough to be quick. */
 const COMPARE_DPI = 24;
@@ -505,7 +522,13 @@ async function main(): Promise<void> {
   let server: ViteDevServer | null = null;
   let browser: Browser | null = null;
   try {
-    server = await createServer({ root: projectRoot, server: { port: 0 }, logLevel: 'warn' });
+    server = await createServer({
+      root: projectRoot,
+      // pdf.js' worker is pulled in by URL, and in a git worktree `node_modules`
+      // lives outside the Vite root — allow wherever it actually resolved to.
+      server: { port: 0, fs: { allow: [projectRoot, ...nodeModulesRoots()] } },
+      logLevel: 'warn',
+    });
     await server.listen();
     const url = server.resolvedUrls?.local[0];
     if (!url) throw new Error('vite did not report a local URL');

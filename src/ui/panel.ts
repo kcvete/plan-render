@@ -26,10 +26,13 @@ import { el, on } from './dom';
 import { createInspector, type Inspector } from './inspector';
 import { createLayerList, type LayerList } from './layerList';
 import { presetById, presetOptions } from './presets';
+import { installShortcuts } from './shortcuts';
 import { createStore, type ExportDpi, type Store } from './store';
-import { createTopBar, type TopBar } from './topbar';
+import { createTopBar, type OpenFileOptions, type TopBar } from './topbar';
 import { createViewport, type RenderRequest, type ViewportPanel } from './viewport';
 import './styles.css';
+
+export type { OpenFileOptions };
 
 export interface PlanPanelCallbacks extends PanelCallbacks {
   /**
@@ -38,10 +41,20 @@ export interface PlanPanelCallbacks extends PanelCallbacks {
    * pass. Optional — without it the viewport just paints the background colour.
    */
   onRender?(req: RenderRequest): void;
-  /** A PDF was chosen or dropped. The panel does not parse PDFs itself. */
-  onOpenFile?(file: File): void | Promise<void>;
+  /**
+   * A PDF was chosen or dropped. The panel does not parse PDFs itself.
+   * `opts.preset === null` means "open it with no styling at all".
+   */
+  onOpenFile?(file: File, opts?: OpenFileOptions): void | Promise<void>;
   /** A built-in preset was picked and applied. */
   onPresetApplied?(presetId: string, project: Project): void;
+  /**
+   * A different page of a multi-page PDF was picked (1-based). Without it the
+   * page selector never appears — nothing could act on it.
+   */
+  onPageChange?(page: number): void;
+  /** Export every built-in preset at `dpi`. Without it the button is hidden. */
+  onExportAllPresets?(dpi: ExportDpi): void;
 }
 
 export interface PlanPanel extends Panel {
@@ -58,6 +71,15 @@ export interface PlanPanel extends Panel {
   setStatus(text: string): void;
   setBusy(busy: boolean, progress?: number): void;
   fit(): void;
+  /**
+   * Show a dismissable banner over the plan — the one channel for something the
+   * user has to act on rather than merely read (the status line scrolls past).
+   * `action` adds a button; `null` clears whatever is showing.
+   */
+  setHint(
+    text: string | null,
+    action?: { label: string; onClick: () => void },
+  ): void;
 }
 
 export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
@@ -71,7 +93,7 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
   const inspector: Inspector = createInspector(store);
 
   const topbar: TopBar = createTopBar(store, {
-    onOpenFile: (file) => void openFile(file),
+    onOpenFile: (file, opts) => void openFile(file, opts),
     onPreset: (id) => {
       store.setPresetId(id);
       applyPresetById(id);
@@ -86,16 +108,67 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
       store.setDpi(dpi);
       cb.onExport(dpi);
     },
+    onPageChange: cb.onPageChange ? (page) => cb.onPageChange?.(page) : undefined,
+    onExportAll: cb.onExportAllPresets ? (dpi) => cb.onExportAllPresets?.(dpi) : undefined,
   });
 
   const dropOverlay = el('div', { class: 'pr-drop', text: 'Drop a PDF' });
   dropOverlay.hidden = true;
 
+  /**
+   * A banner over the plan, for the one thing the status line cannot carry: a
+   * message the user has to *act* on. It exists because of a specific failure —
+   * a PDF with no optional-content layers renders blank under any preset (every
+   * preset keys on CAD layer names), and a blank sheet with a cheerful status
+   * line reads as a broken app.
+   */
+  const hintBanner = el('div', { class: 'pr-hint-banner' });
+  hintBanner.hidden = true;
+  const hintText = el('span');
+  const hintAction = el('button', { class: 'pr-btn', attrs: { type: 'button' } });
+  hintAction.hidden = true;
+  const hintClose = el('button', {
+    class: 'pr-hint-banner-close',
+    text: '×',
+    attrs: { type: 'button', title: 'Dismiss' },
+  });
+  hintBanner.append(hintText, hintAction, hintClose);
+  disposers.push(on(hintClose, 'click', () => setHint(null)));
+  let hintActionOff: (() => void) | null = null;
+
+  function setHint(text: string | null, action?: { label: string; onClick: () => void }): void {
+    // The action's listener is per-message, so it has to be dropped with the
+    // message — otherwise a second banner would fire the first one's handler.
+    hintActionOff?.();
+    hintActionOff = null;
+    if (text === null) {
+      hintBanner.hidden = true;
+      hintAction.hidden = true;
+      return;
+    }
+    hintText.textContent = text;
+    hintBanner.hidden = false;
+    if (action) {
+      hintAction.textContent = action.label;
+      hintAction.hidden = false;
+      hintActionOff = on(hintAction, 'click', () => {
+        action.onClick();
+        setHint(null);
+      });
+    } else {
+      hintAction.hidden = true;
+    }
+  }
+  disposers.push(() => hintActionOff?.());
+
   const root = el(
     'div',
     { class: 'pr-app' },
     topbar.el,
-    el('div', { class: 'pr-main' }, layers.el, viewport.el, inspector.el),
+    // The banner goes *inside* the main row, not next to the top bar, so it
+    // positions against the canvas area and cannot cover the controls it is
+    // telling the user about.
+    el('div', { class: 'pr-main' }, layers.el, viewport.el, inspector.el, hintBanner),
     dropOverlay,
   );
 
@@ -105,7 +178,7 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
 
   /* --- file open ------------------------------------------------------- */
 
-  async function openFile(file: File): Promise<void> {
+  async function openFile(file: File, opts?: OpenFileOptions): Promise<void> {
     if (!cb.onOpenFile) {
       store.setStatus('No PDF loader wired');
       return;
@@ -113,7 +186,7 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
     store.setBusy(true);
     store.setStatus(`Opening ${file.name}…`);
     try {
-      await cb.onOpenFile(file);
+      await cb.onOpenFile(file, opts);
       store.setStatus(file.name);
     } catch (err) {
       store.setStatus(`Failed to open ${file.name}: ${String(err)}`);
@@ -153,8 +226,12 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
 
   /* --- shortcuts --------------------------------------------------------- */
 
+  // Zoom and fit stay here — they are the viewport's own keys and need no
+  // knowledge of layers or presets. Everything else, and the `?` cheat sheet
+  // that documents all of it, lives in `shortcuts.ts`.
   disposers.push(
     on(window, 'keydown', ((ev: KeyboardEvent) => {
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       const target = ev.target as HTMLElement | null;
       if (target && /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName)) return;
       if (ev.key === 'f' || ev.key === 'F') viewport.fit();
@@ -177,6 +254,18 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
     viewport.invalidate({ preview: false, immediate: true });
     return project;
   }
+
+  /* --- the shortcut table + cheat sheet ------------------------------------ */
+
+  disposers.push(
+    installShortcuts(store, {
+      root,
+      presetIds: presetOptions.map(([id]) => id),
+      applyPresetById,
+      fit: () => viewport.fit(),
+      exportPng: (dpi) => cb.onExport(dpi),
+    }),
+  );
 
   /* --- Panel contract ------------------------------------------------------ */
 
@@ -216,6 +305,8 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
     setBusy(busy, progress) {
       store.setBusy(busy, progress ?? -1);
     },
+
+    setHint,
 
     fit() {
       viewport.fit();

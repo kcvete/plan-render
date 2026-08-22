@@ -1204,7 +1204,16 @@ export async function exportDxf(
   // texture or a sprite becomes an IMAGE, and a flat one a solid HATCH.
   if (opts.annotations !== false) {
     const parts = buildAnnotations(doc, project);
-    const shapes: AnnotShape[] = [...parts.legend, ...parts.scaleBar, ...parts.north];
+    // Labels included: they are page furniture like the rest, and a CAD user
+    // who freezes `ANNOTATIONS` expects the notes to go with it. The halo does
+    // not survive — a DXF `TEXT` has no such attribute — which is noted on
+    // `AnnotText.halo`.
+    const shapes: AnnotShape[] = [
+      ...parts.legend,
+      ...parts.scaleBar,
+      ...parts.north,
+      ...parts.labels,
+    ];
     if (shapes.length > 0) {
       const annotLayer = names.unique(DXF_ANNOTATION_LAYER, 'ANNOTATIONS_1');
       writer.addLayer({

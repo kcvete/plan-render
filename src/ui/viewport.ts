@@ -13,7 +13,8 @@
  *                        trailing paint for the final value, `preview: false`
  */
 
-import type { Viewport as PageViewport } from '../types';
+import { createLabel, labelBox } from '../core/labels';
+import type { TextLabel, Viewport as PageViewport } from '../types';
 import { clamp, el, on } from './dom';
 import type { Store } from './store';
 
@@ -59,6 +60,9 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
 
   const canvas = el('canvas', { class: 'pr-canvas' });
   const zoomLabel = el('span', { class: 'pr-zoom-label', text: '100%' });
+  const labelBtn = button('Label', 'Place text labels (A)', () =>
+    store.setTool(store.get().tool === 'label' ? 'pan' : 'label'),
+  );
   const hud = el(
     'div',
     { class: 'pr-hud' },
@@ -66,6 +70,7 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
     zoomLabel,
     button('+', 'Zoom in', () => zoomBy(1.25)),
     button('Fit', 'Fit page (F)', () => fit()),
+    labelBtn,
   );
   const placeholder = el('div', { class: 'pr-viewport-placeholder' }, 'Drop a PDF to begin');
   const stage = el('div', { class: 'pr-stage' }, canvas, placeholder, hud);
@@ -156,9 +161,138 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
     }, { passive: false }),
   );
 
+  /* --- text labels ------------------------------------------------------ */
+  /*
+   * Two interactions share the same button-1 press, ahead of the pan:
+   *
+   *   tool 'label' — a click drops a new label at that page point.
+   *   tool 'pan'   — a click that lands on an existing label picks it up (or
+   *                  picks up its leader target); anything else pans.
+   *
+   * Hit testing goes through `labelBox` — the *same* function the engine builds
+   * the painted box from — so what you can grab is exactly what you can see.
+   * That function is a pure estimate rather than a canvas measurement precisely
+   * so that the three export back-ends and this hit test cannot drift apart;
+   * see `src/core/labels.ts`.
+   */
+
+  /** Pointer position in page pt, and the CSS-px-per-pt scale it was read at. */
+  function pagePoint(ev: PointerEvent): { x: number; y: number; scale: number } {
+    const rect = stage.getBoundingClientRect();
+    const { scale, tx, ty } = store.get().view;
+    return {
+      x: (ev.clientX - rect.left - tx) / scale,
+      y: (ev.clientY - rect.top - ty) / scale,
+      scale,
+    };
+  }
+
+  /** Topmost label under a page point, and which part of it was grabbed. */
+  function hitLabel(
+    px: number,
+    py: number,
+    scale: number,
+  ): { label: TextLabel; part: 'text' | 'leader' } | null {
+    const list = store.labels();
+    // Front to back: the last one painted is the one you see on top.
+    for (let i = list.length - 1; i >= 0; i--) {
+      const a = list[i] as TextLabel;
+      if (a.leader) {
+        // A ~7 CSS px grab radius, so the handle stays usable at any zoom.
+        const r = Math.max(7 / Math.max(scale, 1e-6), a.fontSize * 0.4);
+        if (Math.hypot(a.leader.x - px, a.leader.y - py) <= r) return { label: a, part: 'leader' };
+      }
+      const box = labelBox(a);
+      if (px >= box.left && px <= box.right && py >= box.top && py <= box.bottom) {
+        return { label: a, part: 'text' };
+      }
+    }
+    return null;
+  }
+
+  /** `true` when the press was consumed by the label tool (so: do not pan). */
+  function handleLabelPointerDown(ev: PointerEvent): boolean {
+    const state = store.get();
+    if (!state.project) return false;
+    const pt = pagePoint(ev);
+    if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false;
+
+    if (state.tool === 'label') {
+      const page = state.doc?.pageSize;
+      const a = createLabel(
+        Math.round(pt.x * 100) / 100,
+        Math.round(pt.y * 100) / 100,
+        {},
+        page ? Math.min(page.width, page.height) : 0,
+      );
+      store.addLabel(a);
+      store.selectLabel(a.id);
+      // One label per click: staying armed would carpet the sheet.
+      store.setTool('pan');
+      ev.preventDefault();
+      return true;
+    }
+
+    const hit = hitLabel(pt.x, pt.y, pt.scale);
+    if (!hit) return false;
+
+    const { label: target, part } = hit;
+    store.selectLabel(target.id);
+    ev.preventDefault();
+
+    const from = { x: target.x, y: target.y };
+    const leaderFrom = target.leader ? { ...target.leader } : null;
+    let moved = false;
+    stage.setPointerCapture(ev.pointerId);
+
+    const apply = (m: PointerEvent, continuous: boolean): void => {
+      const now = pagePoint(m);
+      const dx = now.x - pt.x;
+      const dy = now.y - pt.y;
+      if (part === 'leader' && leaderFrom) {
+        store.updateLabel(
+          target.id,
+          { leader: { x: leaderFrom.x + dx, y: leaderFrom.y + dy } },
+          { continuous },
+        );
+      } else {
+        store.updateLabel(target.id, { x: from.x + dx, y: from.y + dy }, { continuous });
+      }
+    };
+    const move = (m: PointerEvent): void => {
+      const now = pagePoint(m);
+      // A press that never really moves is a selection, not a drag — so it
+      // leaves no undo entry and no repaint.
+      if (!moved && Math.hypot((now.x - pt.x) * now.scale, (now.y - pt.y) * now.scale) < 2) return;
+      moved = true;
+      apply(m, true);
+    };
+    const up = (u: PointerEvent): void => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      // The trailing non-continuous commit closes the history group, exactly
+      // like the `change` a slider fires on release.
+      if (moved) apply(u, false);
+      invalidate({ preview: false });
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    return true;
+  }
+
+  /** HUD state + cursor for the current tool. */
+  function syncTool(): void {
+    const armed = store.get().tool === 'label';
+    labelBtn.classList.toggle('is-active', armed);
+    labelBtn.setAttribute('aria-pressed', armed ? 'true' : 'false');
+    stage.classList.toggle('is-labelling', armed);
+  }
+  syncTool();
+
   disposers.push(
     on(stage, 'pointerdown', (ev) => {
       if (!store.doc || ev.button !== 0) return;
+      if (handleLabelPointerDown(ev)) return;
       const start = store.get().view;
       const x0 = ev.clientX;
       const y0 = ev.clientY;
@@ -293,6 +427,8 @@ export function createViewport(store: Store, opts: ViewportOptions = {}): Viewpo
         invalidate({ preview: true });
       } else if (event === 'project' || event === 'order') {
         invalidate({ preview: false });
+      } else if (event === 'ui') {
+        syncTool();
       }
     }),
   );

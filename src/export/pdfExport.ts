@@ -441,6 +441,7 @@ export async function exportLayeredPdfReport(
     ...annotations.legend,
     ...annotations.scaleBar,
     ...annotations.north,
+    ...annotations.labels,
   ];
   let annotationRuns = 0;
   if (annotationShapeList.length > 0) {
@@ -1106,9 +1107,31 @@ function emitAnnotationText(
   const sin = Math.sin(theta);
   const x = shape.x + dx * cos - dy * sin;
   const y = shape.y + dx * sin + dy * cos;
+  const alpha = clamp01(shape.alpha ?? 1);
+  const halo = shape.halo;
+  if (halo && halo.width > 0) {
+    // Text rendering mode 1 = stroke only. Emitted as its own run *underneath*
+    // the fill, so the halo behaves exactly as the canvas one does: a stroke
+    // straddles the glyph outline, so the width is doubled to leave `width` pt
+    // of visible paper.
+    out.push(
+      'q',
+      `/${opts.gs.get({ ca: alpha, CA: alpha })} gs`,
+      `${rgOps(parseHex(halo.color))} RG`,
+      `${num(halo.width * 2)} w`,
+      '1 j',
+      'BT',
+      '1 Tr',
+      `/${opts.fontRes} ${num(size)} Tf`,
+      `${num(cos)} ${num(sin)} ${num(sin)} ${num(-cos)} ${num(x)} ${num(y)} Tm`,
+      `${winAnsiHex(str)} Tj`,
+      'ET',
+      'Q',
+    );
+  }
   out.push(
     'q',
-    `/${opts.gs.get({ ca: clamp01(shape.alpha ?? 1) })} gs`,
+    `/${opts.gs.get({ ca: alpha })} gs`,
     `${rgOps(parseHex(shape.color))} rg`,
     'BT',
     `/${opts.fontRes} ${num(size)} Tf`,

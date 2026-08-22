@@ -933,10 +933,53 @@ export interface LegendSettings {
   hidden: string[];
 }
 
+/** How a {@link TextLabel}'s leader line ends at the thing it points at. */
+export type LeaderStyle = 'line' | 'arrow' | 'dot';
+
+/**
+ * A free text label the user placed on the sheet.
+ *
+ * Deliberately part of {@link AnnotationSettings} rather than a list of its own:
+ * annotations are the one thing every back-end already draws from a shared
+ * vector IR (`src/engine/annotations.ts`), so a label reaches the PNG, the
+ * layered PDF and the DXF for free. Positions are page pt, like everything else
+ * in this file.
+ */
+export interface TextLabel {
+  /** Stable id — the UI selection key. Unique within the project. */
+  id: string;
+  /** One line; newlines are collapsed to spaces by `labelText()`. */
+  text: string;
+  /** Anchor, page pt. `align` says which end of the run this is. */
+  x: number;
+  y: number;
+  /** Em size, page pt. */
+  fontSize: number;
+  color: string;
+  bold: boolean;
+  align: 'left' | 'center' | 'right';
+  /**
+   * Paper-coloured outline drawn behind the glyphs, page pt. `0` = off. This is
+   * what lets a label survive a ground texture or a tree canopy.
+   */
+  halo: number;
+  /** Where the leader points, page pt, or `null` for a bare label. */
+  leader: { x: number; y: number } | null;
+  leaderStyle: LeaderStyle;
+  /** 0..1. */
+  opacity: number;
+}
+
 export interface AnnotationSettings {
   north: NorthArrowSettings;
   scaleBar: ScaleBarSettings;
   legend: LegendSettings;
+  /**
+   * Free text labels, in paint order (back to front). Additive: an older preset
+   * has none, so every consumer goes through
+   * `resolveAnnotations(project, pageSize)` rather than reading this directly.
+   */
+  labels: TextLabel[];
 }
 
 /**

@@ -76,6 +76,7 @@ import {
   colorInput,
   colorListInput,
   dashControl,
+  installMenuCloser,
   row,
   section,
   segmented,
@@ -182,6 +183,44 @@ const SEAMLESS_HINTS: Record<SeamlessMode, string> = {
   mirror: 'Mirrors the image into four quadrants. Always seamless, but visibly symmetric.',
   none: 'Use the image exactly as uploaded — right for art that already tiles.',
 };
+
+/* ------------------------------------------------------------------ */
+/* Control-tree disposers                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Subscriptions owned by the control tree currently on screen.
+ *
+ * The inspector rebuilds that whole tree on every selection change and on every
+ * structural edit, and the controls it builds are plain functions with no
+ * disposal hook of their own — so anything they subscribe to *outside* their own
+ * DOM (an asset-store broadcast, a global listener) outlives the tree that made
+ * it. This is the sink: a control calls {@link registerTreeDisposer}, and
+ * `rebuild()` runs and clears the list before it builds the next tree.
+ *
+ * Ambient rather than a parameter for the same reason `installPaletteSource` is:
+ * threading a disposer bag through eight layers of builder functions to reach
+ * two call sites is worse than the module-level variable, and the inspector is a
+ * singleton in practice.
+ */
+let treeDisposers: (() => void)[] = [];
+
+function registerTreeDisposer(off: () => void): void {
+  treeDisposers.push(off);
+}
+
+/** Drop everything the previous control tree subscribed to. */
+function disposeTree(): void {
+  const list = treeDisposers;
+  treeDisposers = [];
+  for (const off of list) {
+    try {
+      off();
+    } catch (err) {
+      console.warn('plan-render: inspector disposer failed', err);
+    }
+  }
+}
 
 /** A dismissable modal card. Returns its close function. */
 function modal(title: string, body: HTMLElement, foot: HTMLElement): () => void {
@@ -492,7 +531,11 @@ function assetSelect<T extends string>(opts: {
     menu.hidden = !menu.hidden;
     wrap.classList.toggle('is-open', !menu.hidden);
   });
-  on(document.body, 'click', () => close());
+  // The *shared* outside-click closer, not one of our own: this function runs
+  // once per asset picker per inspector rebuild, and a `document.body` listener
+  // added here would never be removed — every click on the layer list left
+  // another one behind, holding its whole detached control tree alive.
+  installMenuCloser();
 
   // `stopPropagation` matters as much as `preventDefault`: the app root has its
   // own drop handler for opening a PDF, and without this an image dropped on the
@@ -521,6 +564,10 @@ function assetSelect<T extends string>(opts: {
     rebuild();
     paintButton();
   });
+  // Belt and braces: the self-unhook above only fires on the *next* broadcast,
+  // which may never come, so the inspector also drops it on its next rebuild.
+  // See `registerTreeDisposer`.
+  registerTreeDisposer(off);
 
   rebuild();
   paintButton();
@@ -745,6 +792,7 @@ export function createInspector(store: Store): Inspector {
   function rebuild(): void {
     const state = store.get();
     clear(body);
+    disposeTree();
     annotations?.destroy();
     annotations = null;
     syncers = [];
@@ -2021,6 +2069,7 @@ export function createInspector(store: Store): Inspector {
     destroy() {
       off();
       offPalette();
+      disposeTree();
       annotations?.destroy();
       annotations = null;
     },

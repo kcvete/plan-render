@@ -36,6 +36,7 @@ import type {
   PlanDocument,
   PostStyle,
   Project,
+  TextLabel,
 } from '../types';
 import {
   coalesceKey,
@@ -64,6 +65,15 @@ export interface ViewState {
 
 export type ExportDpi = 72 | 150 | 200;
 
+/**
+ * What a press on the canvas does.
+ *
+ * `'pan'` drags the sheet, and picks up a label that happens to be under the
+ * pointer; `'label'` drops a new one where you click. Toggled by the viewport's
+ * HUD button and by the `A` key.
+ */
+export type CanvasTool = 'pan' | 'label';
+
 export interface UiState {
   doc: PlanDocument | null;
   project: Project | null;
@@ -77,6 +87,13 @@ export interface UiState {
   busy: boolean;
   /** 0..1 while `busy`, or -1 for indeterminate. */
   progress: number;
+  /** 1-based page of the open PDF that is currently extracted. */
+  pageIndex: number;
+  /** Pages in the open PDF. `1` when unknown or single-page. */
+  pageCount: number;
+  /** Which text label the Page tab is editing, or `null`. */
+  selectedLabelId: string | null;
+  tool: CanvasTool;
 }
 
 /** What changed, so subscribers can skip work they do not need. */
@@ -142,6 +159,10 @@ export class Store {
       status: '',
       busy: false,
       progress: -1,
+      pageIndex: 1,
+      pageCount: 1,
+      selectedLabelId: null,
+      tool: 'pan',
     };
   }
 
@@ -245,6 +266,9 @@ export class Store {
       ...this.state,
       doc,
       selectedLayerId: doc?.layers[0]?.id ?? null,
+      // Label ids are per project, and the project is about to be replaced.
+      selectedLabelId: null,
+      tool: 'pan',
     };
     // Styles are keyed by per-document OCG ids: an undo stack from the previous
     // PDF would restore styles onto ids that no longer exist.
@@ -534,6 +558,107 @@ export class Store {
 
   setPresetId(presetId: string): void {
     this.state = { ...this.state, presetId };
+    this.emit('ui');
+  }
+
+  /**
+   * Record which page of a multi-page PDF is open. The integrator sets this
+   * right after `setDocument`; the top bar's page picker reads it.
+   *
+   * View state, not project state: `styles` are per *document* and are carried
+   * across a page switch, which is what makes a multi-sheet drawing set styleable
+   * once rather than once per sheet.
+   */
+  setPage(pageIndex: number, pageCount = this.state.pageCount): void {
+    const count = Math.max(1, Math.round(pageCount) || 1);
+    const index = Math.min(Math.max(1, Math.round(pageIndex) || 1), count);
+    if (this.state.pageIndex === index && this.state.pageCount === count) return;
+    this.state = { ...this.state, pageIndex: index, pageCount: count };
+    this.emit('ui');
+  }
+
+  /* --- text labels ---------------------------------------------------- */
+  /*
+   * Labels are a *list* inside `annotations`, so unlike the deep-merge mutators
+   * above these rebuild the array. Everything else is the same shape: a fresh
+   * `Project`, one `commit` so undo and the autosave both see it, and
+   * `schedule(continuous)` so a drag folds into one render per frame budget and
+   * one undo entry.
+   */
+
+  /** The project's labels — never `undefined`, so callers can just iterate. */
+  labels(): readonly TextLabel[] {
+    const project = this.state.project;
+    if (!project) return [];
+    return resolveAnnotations(project, this.state.doc?.pageSize).labels;
+  }
+
+  /** The label the Page tab is editing, or `null`. */
+  selectedLabel(): TextLabel | null {
+    const id = this.state.selectedLabelId;
+    if (!id) return null;
+    return this.labels().find((a) => a.id === id) ?? null;
+  }
+
+  /** Replace the whole label list in one undoable step. */
+  private setLabels(labels: TextLabel[], key: string | null, label: string, continuous = false): void {
+    const project = this.state.project;
+    if (!project) return;
+    const base = resolveAnnotations(project, this.state.doc?.pageSize);
+    const next: Project = { ...project, annotations: { ...base, labels } };
+    this.state = { ...this.state, project: next };
+    this.emit('project');
+    this.commit(next, 'push', { key, label, coalesce: continuous });
+    this.schedule(continuous);
+  }
+
+  /** Append a label. The caller builds it (`createLabel` in core). */
+  addLabel(a: TextLabel): void {
+    if (!this.state.project) return;
+    this.setLabels([...this.labels(), a], null, 'add label');
+  }
+
+  /** Patch one label. `continuous` folds a drag into a single undo step. */
+  updateLabel(id: string, patch: Partial<TextLabel>, opts: { continuous?: boolean } = {}): void {
+    const list = this.labels();
+    if (!list.some((a) => a.id === id)) return;
+    this.setLabels(
+      list.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+      // Per label *and* per field, so moving one label then editing another's
+      // colour is two undo steps.
+      `label:${id}:${Object.keys(patch).sort().join(',')}`,
+      `label ${Object.keys(patch)[0] ?? 'edit'}`,
+      opts.continuous === true,
+    );
+  }
+
+  /** Drop a label. Clears the selection when it was the selected one. */
+  removeLabel(id: string): void {
+    const list = this.labels();
+    if (!list.some((a) => a.id === id)) return;
+    this.setLabels(
+      list.filter((a) => a.id !== id),
+      null,
+      'delete label',
+    );
+    if (this.state.selectedLabelId === id) this.selectLabel(null);
+  }
+
+  /**
+   * Select a label (or `null` to deselect). Selecting one also swings the
+   * inspector to the Page tab, which is where its controls live — otherwise
+   * clicking a label on the canvas would appear to do nothing.
+   */
+  selectLabel(id: string | null): void {
+    if (this.state.selectedLabelId === id) return;
+    this.state = { ...this.state, selectedLabelId: id, tab: id ? 'page' : this.state.tab };
+    this.emit('selection');
+  }
+
+  /** Switch the canvas tool. View state, so no history entry. */
+  setTool(tool: CanvasTool): void {
+    if (this.state.tool === tool) return;
+    this.state = { ...this.state, tool };
     this.emit('ui');
   }
 

@@ -284,6 +284,35 @@ annotations: {
 },
 ```
 
+### Text labels
+
+`AnnotationSettings.labels` is a list of {@link TextLabel}s — free notes the
+user places on the sheet with the `A` tool, each with an optional leader line.
+They live inside `annotations` on purpose: that is the one part of a project
+already lowered to a shared vector IR (`src/engine/annotations.ts`), so a label
+reaches the PNG, the layered PDF and the DXF without any of the three growing a
+special case. A label is emitted as ordinary `AnnotPoly` / `AnnotCircle` /
+`AnnotText` primitives; only `AnnotText.halo` is new, and only the canvas and
+PDF back-ends honour it (a DXF `TEXT` entity has no such attribute).
+
+The model, the sanitiser and — importantly — the **geometry** live in
+`src/core/labels.ts`. `labelBox()` is what the painter derives the leader's
+start point from *and* what `src/ui/viewport.ts` hit-tests against, so what you
+can grab is exactly what you can see. It measures with the same `EM_WIDTH`
+estimate the legend truncates by rather than with a canvas, because three
+back-ends consume the IR and only one of them can measure a string.
+
+### The `original` preset
+
+`src/ui/presets.ts` exports an **empty** `Preset` under the id `original`:
+`applyPreset(doc, original)` reduces to `createProject(doc, name)`, whose
+defaults are the source-faithful ones. It is the answer to "what does this file
+actually look like?", and the fallback for a PDF that has no OCGs at all —
+where every *styling* preset reduces to its `'*'` entry and renders a blank
+sheet, because there are no layer names for it to key on. `src/main.ts` detects
+that case (`doc.layers.every(l => l.id === NO_LAYER)`), opens the file under
+`original` instead, and says so in a banner with a "do it anyway" button.
+
 ---
 
 ## 5. Renderer contract (`src/engine/*`)
@@ -437,14 +466,22 @@ interface PanelCallbacks {
 
 ```ts
 window.planRender = {
-  open(source: string | ArrayBuffer): Promise<void>;
+  open(source: string | ArrayBuffer, opts?: { preset?: string | null }): Promise<void>;
   applyPreset?(name: string): Promise<void>;
   exportPng?(dpi: number): Promise<string>;   // data: URL
+  exportAllPresets?(dpi: number): Promise<number>;  // one PNG per preset, zipped
+  setPage?(page: number): Promise<void>;      // multi-page PDFs, 1-based
+  readonly pageCount: number;
+  readonly pageIndex: number;
   readonly doc: PlanDocument | null;
   readonly project: Project | null;
   readonly ready: boolean;                     // true once a frame is painted
 };
 ```
+
+URL parameters `src/main.ts` honours on boot: `?sample=1` (load the sample),
+`?preset=<id>` (open it under that preset; `original` = none), `?page=<n>`
+(open that sheet), `?fresh=1` (ignore and do not write the session store).
 
 `scripts/screenshot.ts` drives exactly this and degrades gracefully while
 `applyPreset` / `exportPng` are still missing.
@@ -549,6 +586,10 @@ npm run dump-layers -- other.pdf --json
 npm run screenshot     # boots vite + chromium -> out/demo.png
 npm run screenshot -- --preset moody --dpi 150 --out out/moody.png
 npm run test:text      # label transforms + crops vs a pdf.js render -> out/crop-text*.png
+npm run test:engine    # the engine assertions (scripts/engine-page.html) in chromium
+npm run test:ui        # shortcuts, the Original preset, labels, pages -> out/port/
+npm run test:history   # undo/redo + the session store
+npm run tile-blur      # tiled vs single-canvas at 200 dpi -> out/tile-blur/ (see PERF.md)
 ```
 
 ### pdf.js wiring notes

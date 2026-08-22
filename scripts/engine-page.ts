@@ -12,7 +12,8 @@
  * the real sample without a full-size canvas.
  */
 
-import { applyPreset, createProject, type Preset } from '../src/core/project';
+import { applyPreset, createProject, defaultLegend, type Preset } from '../src/core/project';
+import { legendBox } from '../src/engine/annotations';
 import { loadPlanDocument } from '../src/core/loadPdf';
 import { configurePdfWorker } from '../src/core/pdfWorker';
 import {
@@ -257,6 +258,17 @@ function onlyLayers(doc: PlanDocument, base: Project, names: string[]): Project 
     project.styles[layer.id] = style;
   }
   return project;
+}
+
+/** Extract the sample once. Shared by `run()` and the tile-blur probe. */
+async function loadDoc(): Promise<PlanDocument> {
+  configurePdfWorker();
+  const bytes = await (await fetch(SAMPLE_URL)).arrayBuffer();
+  const { doc } = await loadPlanDocument(bytes, {
+    standardFontDataUrl: new URL('/pdfjs/standard_fonts/', location.origin).href,
+    cMapUrl: new URL('/pdfjs/cmaps/', location.origin).href,
+  });
+  return doc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -553,6 +565,43 @@ async function run(): Promise<EngineReport> {
     ms200,
   );
 
+  /* ---- 10. the legend stays on the sheet ---- */
+  // Font size, row height and column width are all live sliders whose upper
+  // bounds are a fraction of the page, so an eleven-row legend at 40 pt is a
+  // card several times taller than the drawing. It used to run straight off the
+  // bottom edge, taking most of its own rows with it and leaving no hint that
+  // anything was missing.
+  {
+    const page = doc.pageSize;
+    const base = defaultLegend(page);
+    const modest = legendBox({ ...base, enabled: true }, 11, page);
+    const huge = legendBox(
+      { ...base, enabled: true, fontSize: 90, rowHeight: 320, columnWidth: 900, columns: 1 },
+      11,
+      page,
+    );
+    add(
+      'a modest legend is left exactly where it was placed',
+      modest.x === base.x &&
+        modest.y === base.y &&
+        modest.visible === 11 &&
+        modest.truncated === 0,
+      `${modest.x.toFixed(0)},${modest.y.toFixed(0)} pt, ${modest.visible} rows shown`,
+    );
+    add(
+      'an oversized legend is clamped to the sheet and reports the overflow',
+      huge.x >= 0 &&
+        huge.y >= 0 &&
+        huge.x + huge.w <= page.width + 0.5 &&
+        huge.y + huge.h <= page.height + 0.5 &&
+        huge.visible + huge.truncated === 11 &&
+        huge.truncated > 0,
+      `card ${huge.w.toFixed(0)}×${huge.h.toFixed(0)} at ${huge.x.toFixed(0)},${huge.y.toFixed(0)} ` +
+        `on a ${page.width.toFixed(0)}×${page.height.toFixed(0)} pt sheet — ` +
+        `${huge.visible} rows shown, ${huge.truncated} more`,
+    );
+  }
+
   renderer.dispose();
 
   const report: EngineReport = {
@@ -568,11 +617,125 @@ async function run(): Promise<EngineReport> {
   return report;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Tiled-vs-single blur probe                                          */
+/* ------------------------------------------------------------------ */
+
+export interface TileBlurReport {
+  dpi: number;
+  /** Region of the page measured, page pt. */
+  region: { x: number; y: number; width: number; height: number };
+  width: number;
+  height: number;
+  maxTile: number;
+  /** With the preset's blur (feather, inner/drop shadow, clip feather) on. */
+  withBlur: { max: number; mean: number; over16: number; fraction: number };
+  /** The identical comparison with every blur switched off. */
+  withoutBlur: { max: number; mean: number; over16: number; fraction: number };
+  singleMs: number;
+  tiledMs: number;
+  images: Record<string, string>;
+}
+
+/**
+ * How far a tiled render drifts from a single-canvas one, at export resolution,
+ * with and without blur.
+ *
+ * `run()`'s own tiling check is at 30 dpi over the whole sheet, where a blur
+ * sigma is a couple of pixels and the difference hides inside the antialiasing.
+ * This one measures at the resolution people actually export at, over a region
+ * small enough for two full canvases to coexist, and splits the delta into
+ * "blur on" and "blur off" so the cause is attributable rather than asserted.
+ */
+async function runTileBlur(
+  opts: { dpi?: number; maxTile?: number } = {},
+): Promise<TileBlurReport> {
+  const dpi = opts.dpi ?? 200;
+  const maxTile = opts.maxTile ?? 1024;
+  const doc = await loadDoc();
+  const renderer = new PlanRenderer(doc, true);
+  const styled = applyPreset(doc, TEST_PRESET);
+
+  // A window over the middle of the site: big enough to hold several tiles at
+  // `maxTile`, small enough that two canvases plus a diff fit in memory.
+  const region = {
+    x: doc.pageSize.width * 0.28,
+    y: doc.pageSize.height * 0.3,
+    width: 1200,
+    height: 900,
+  };
+
+  const noBlur: Project = { ...styled, styles: { ...styled.styles } };
+  for (const id of Object.keys(noBlur.styles)) {
+    const st = noBlur.styles[id] as (typeof noBlur.styles)[string];
+    noBlur.styles[id] = {
+      ...st,
+      effects: {
+        ...st.effects,
+        feather: 0,
+        innerShadow: { ...st.effects.innerShadow, enabled: false },
+        dropShadow: { ...st.effects.dropShadow, enabled: false },
+      },
+    };
+  }
+  if (noBlur.clip) noBlur.clip = { ...noBlur.clip, feather: 0, shadow: { ...noBlur.clip.shadow, enabled: false } };
+
+  const images: Record<string, string> = {};
+
+  const compare = async (
+    project: Project,
+    tag: string,
+  ): Promise<{ max: number; mean: number; over16: number; fraction: number; singleMs: number; tiledMs: number }> => {
+    const single = await renderer.render(project, { dpi, viewport: region, maxTile: 8192 });
+    const singlePixels = pixels(single.canvas);
+    const tiled = await renderer.render(project, { dpi, viewport: region, maxTile });
+    const d = diffDetail(singlePixels, pixels(tiled.canvas));
+    images[`${tag}-diff`] = await toDataUrl(d.canvas);
+    images[`${tag}-single`] = await toDataUrl(single.canvas);
+    return {
+      max: d.max,
+      mean: d.mean,
+      over16: d.over16,
+      fraction: d.over16 / (single.width * single.height),
+      singleMs: single.ms,
+      tiledMs: tiled.ms,
+    };
+  };
+
+  const withBlur = await compare(styled, 'blur-on');
+  const withoutBlur = await compare(noBlur, 'blur-off');
+  const px = { w: Math.round((region.width * dpi) / 72), h: Math.round((region.height * dpi) / 72) };
+  renderer.dispose();
+
+  say(
+    `tile-blur @${dpi} dpi, ${px.w}×${px.h}, maxTile ${maxTile}: ` +
+      `blur on max ${withBlur.max} / ${(withBlur.fraction * 100).toFixed(4)}% over 16; ` +
+      `blur off max ${withoutBlur.max} / ${(withoutBlur.fraction * 100).toFixed(4)}% over 16`,
+  );
+
+  return {
+    dpi,
+    region,
+    width: px.w,
+    height: px.h,
+    maxTile,
+    withBlur,
+    withoutBlur,
+    singleMs: withBlur.singleMs,
+    tiledMs: withBlur.tiledMs,
+    images,
+  };
+}
+
 declare global {
   interface Window {
-    engineTest: { run(): Promise<EngineReport> };
+    engineTest: {
+      run(): Promise<EngineReport>;
+      tileBlur(opts?: { dpi?: number; maxTile?: number }): Promise<TileBlurReport>;
+    };
   }
 }
 
-window.engineTest = { run };
+window.engineTest = { run, tileBlur: runTileBlur };
 say('ready');

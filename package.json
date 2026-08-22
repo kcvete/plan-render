@@ -20,7 +20,9 @@
     "test:pdf-export": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/pdf-export-check.ts",
     "test:history": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/history-test.ts",
     "dxf": "tsx scripts/dxf-export.ts",
-    "dxf-check": "tsx scripts/dxf-check.ts"
+    "dxf-check": "tsx scripts/dxf-check.ts",
+    "test:ui": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/ui-check.ts",
+    "tile-blur": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/tile-blur.ts"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",

@@ -20,12 +20,29 @@
  * byte-identical in size to the original.
  */
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+/** Directories Vite must be allowed to serve so `pdf.worker.mjs` resolves. */
+function nodeModulesRoots(): string[] {
+  const roots = new Set<string>();
+  try {
+    const require_ = createRequire(import.meta.url);
+    const entry = require_.resolve('pdfjs-dist/build/pdf.mjs');
+    const idx = entry.lastIndexOf(`${sep}node_modules${sep}`);
+    if (idx >= 0) roots.add(entry.slice(0, idx + `${sep}node_modules`.length));
+  } catch {
+    /* fall through to the ancestor walk */
+  }
+  // A worktree at `<repo>/.claude/worktrees/<name>` shares `<repo>/node_modules`.
+  for (const up of ['..', '../..', '../../..']) roots.add(resolve(projectRoot, up));
+  return [...roots];
+}
 const TIMEOUT = 300_000;
 const GROUND_LAYER = 'območje';
 
@@ -256,7 +273,13 @@ async function main(): Promise<void> {
   const errors: string[] = [];
 
   try {
-    server = await createServer({ root: projectRoot, server: { port: 0 }, logLevel: 'warn' });
+    server = await createServer({
+      root: projectRoot,
+      // pdf.js' worker is pulled in by URL, and in a git worktree `node_modules`
+      // lives outside the Vite root — allow wherever it actually resolved to.
+      server: { port: 0, fs: { allow: [projectRoot, ...nodeModulesRoots()] } },
+      logLevel: 'warn',
+    });
     await server.listen();
     const url = server.resolvedUrls?.local[0];
     if (!url) throw new Error('vite did not report a local URL');
@@ -303,6 +326,36 @@ async function main(): Promise<void> {
     if (worst > 1.6) throw new Error(`visible seam: worst score ${worst.toFixed(2)}×`);
 
     const json = await applyToGround(page, id, GROUND_LAYER);
+
+    /*
+     * Assigning an imported texture must SETTLE.
+     *
+     * A full-quality frame is rendered with `allowStaleTextures`, and anything
+     * it had to substitute is regenerated in the background; `main.ts` repaints
+     * when that lands. The termination condition therefore has to be "the exact
+     * request has been generated", not "the bitmap I got back is the size I
+     * asked for" — a provider is not obliged to return the size it was asked
+     * for, and the imported one stores tiles at ≤1024 px. Ask it for 2048 under
+     * the old test and every repaint re-flagged the asset as stale and asked
+     * for another: repaint, still not 2048, repaint, forever.
+     *
+     * `document.body.dataset.frames` counts full-quality frames, so this is the
+     * cheapest possible check that the loop closes.
+     */
+    const frames = async (): Promise<number> =>
+      Number(await page.evaluate(() => document.body.dataset.frames ?? '0'));
+    await page.waitForTimeout(1500);
+    const settled = await frames();
+    await page.waitForTimeout(2500);
+    const later = await frames();
+    console.log(`settle    ${settled} frames -> ${later} after a further 2.5 s`);
+    if (later > settled + 1) {
+      throw new Error(
+        `imported texture never settles: ${later - settled} extra frames in 2.5 s ` +
+          '(the stale-asset repaint is looping)',
+      );
+    }
+
     const png = await page.evaluate(() => window.planRender.exportPng(96));
     const bytes = await writeDataUrl(png, join(projectRoot, 'out/custom-texture.png'));
     console.log(`plan      ${(bytes / 1e6).toFixed(1)} MB -> out/custom-texture.png`);

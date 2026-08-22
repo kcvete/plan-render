@@ -26,7 +26,12 @@ import { onImportedAssetsChanged } from './assets/imported';
 import { generateTexture } from './assets/textures';
 import { generateTreeSprites } from './assets/sprites';
 import { createCanvas, exportPngWith, PlanRenderer, setAssetProvider, type AnyCanvas } from './engine';
-import { createPlanPanel, setTextureThumbProvider, type RenderRequest } from './ui';
+import {
+  createPlanPanel,
+  NO_STYLING_PRESET,
+  setTextureThumbProvider,
+  type RenderRequest,
+} from './ui';
 import {
   createPersistence,
   createStartPanel,
@@ -36,6 +41,7 @@ import {
   type SessionRecord,
 } from './ui/persist';
 import type { AssetWorkerRequest, AssetWorkerResponse } from './assetWorker';
+import { NO_LAYER } from './types';
 import type { AssetProvider, PlanDocument, Project, TextureId } from './types';
 
 /** Sample shipped with the repo. `public/samples` in a build, `/samples` in dev. */
@@ -146,6 +152,18 @@ let renderer: PlanRenderer | null = null;
 /** SHA-256 of the open PDF — the key every saved session is filed under. */
 let docHash: string | null = null;
 let docName = 'document';
+/**
+ * A private copy of the open PDF's bytes, so switching page can re-extract
+ * without asking for the file again.
+ *
+ * It has to be a *copy*: pdf.js takes ownership of (and detaches) whatever
+ * buffer it is handed, so the one the caller passed in is gone by the time the
+ * document resolves. The session store keeps its own copy for the same reason.
+ */
+let docBytes: ArrayBuffer | null = null;
+/** 1-based page of {@link docBytes} that {@link doc} was extracted from. */
+let docPage = 1;
+let docPageCount = 1;
 /** Aborts the in-flight preview when a newer frame is requested. */
 let renderToken = 0;
 let renderAbort: AbortController | null = null;
@@ -208,9 +226,19 @@ const panel = createPlanPanel({
     void runExport(dpi);
   },
 
-  async onOpenFile(file) {
-    await openPdf(await file.arrayBuffer(), file.name);
+  async onOpenFile(file, opts) {
+    await openPdf(await file.arrayBuffer(), file.name, {
+      preset: opts?.preset,
+    });
     startPanel.hide();
+  },
+
+  onPageChange(page) {
+    void switchPage(page);
+  },
+
+  onExportAllPresets(dpi) {
+    void exportAllPresets(dpi);
   },
 
   onRender(req) {
@@ -356,10 +384,37 @@ async function resumeSession(hash: string): Promise<void> {
  * hash is in place. Without that, opening a second plan wrote the second one's
  * project into the *first* one's record and quietly destroyed its styling.
  */
+export interface OpenOptions {
+  /** `false` skips the saved-session lookup (used by `?fresh=1` paths). */
+  restore?: boolean;
+  /** 1-based page to extract. Default 1, clamped to the document. */
+  page?: number;
+  /**
+   * Styling the freshly-loaded document opens with: a preset id, `null` for
+   * "no styling at all" (the PDF's own colours — see `presets.original`), or
+   * omitted for {@link DEFAULT_PRESET}.
+   */
+  preset?: string | null;
+  /**
+   * Carry this project across instead of applying a preset — used by
+   * {@link switchPage}, and only honoured when every one of its styled layers
+   * re-keys onto the new page (see `retargetProject`).
+   */
+  retain?: Project | null;
+  /** Skip the session write. Set for a page switch: same file, same hash. */
+  remember?: boolean;
+}
+
+/** `opts.preset` → the id to hand `applyPresetById`. */
+function presetIdFor(opts: OpenOptions): string {
+  if (opts.preset === null) return NO_STYLING_PRESET;
+  return opts.preset ?? DEFAULT_PRESET;
+}
+
 export async function openPdf(
   source: ArrayBuffer | string,
   label = 'document',
-  opts: { restore?: boolean } = {},
+  opts: OpenOptions = {},
 ): Promise<PlanDocument> {
   await persistence.flush();
   const previousHash = docHash;
@@ -378,7 +433,7 @@ export async function openPdf(
 async function loadDocument(
   source: ArrayBuffer | string,
   label: string,
-  opts: { restore?: boolean },
+  opts: OpenOptions,
 ): Promise<PlanDocument> {
   configurePdfWorker();
   const t0 = performance.now();
@@ -390,7 +445,7 @@ async function loadDocument(
   const hash = await hashBytes(keep);
   const savedJson = opts.restore === false ? null : await persistence.loadProject(hash);
 
-  const loaded = await loadPlanDocument(bytes, PDFJS_ASSETS);
+  const loaded = await loadPlanDocument(bytes, { ...PDFJS_ASSETS, pageNumber: opts.page ?? 1 });
   timings.loadMs = performance.now() - t0;
 
   renderer?.dispose();
@@ -399,8 +454,14 @@ async function loadDocument(
   framesPainted = 0;
   lastFrame = null;
   document.body.dataset.ready = 'false';
+  // Kept for the page switcher; the load above detached the buffer it was given.
+  docBytes = keep.slice(0);
+  docPage = loaded.pageIndex;
+  docPageCount = loaded.pageCount;
 
   panel.setDocument(doc);
+  panel.store.setPage(loaded.pageIndex, loaded.pageCount);
+  panel.setHint(null);
 
   // A session saved for these exact bytes wins over the default preset. It is
   // still re-keyed through `retargetProject`: the styles were written against
@@ -414,14 +475,48 @@ async function loadDocument(
     }
   }
 
-  if (restored) {
+  // Keep the styling across a page switch when the new page carries the same
+  // CAD layers (the usual case for a multi-sheet drawing set); a half-matched
+  // project looks broken, so `carryProject` is all-or-nothing.
+  const carried = opts.retain ? carryProject(doc, opts.retain) : null;
+
+  if (carried) {
+    project = carried;
+    panel.setProject(carried);
+  } else if (restored) {
     project = restored;
     panel.setProject(restored);
   } else {
+    // A PDF with no optional-content groups has no layer names for a preset to
+    // key on, so every styling preset reduces to its `'*'` entry — which for
+    // Moody, Blueprint, Paper, Flat and Night is "nothing paints". The sheet
+    // came out blank with a status line reporting a successful parse, which
+    // reads as a broken renderer. Open it as-is instead, and say why.
+    const wanted = presetIdFor(opts);
+    // Not `layers.length === 0`: core always synthesises one `NO_LAYER` bucket
+    // for content that sits outside any `/OC … BDC` block, so a PDF with no
+    // optional content at all still reports exactly one layer — the one no
+    // preset can name.
+    const layerless =
+      doc.layers.every((l) => l.id === NO_LAYER) && wanted !== NO_STYLING_PRESET;
+    const chosen = layerless ? NO_STYLING_PRESET : wanted;
     // `applyPresetById` builds the Project, pushes it into the store and asks
     // for a repaint. If the preset id is unknown we still need *a* project.
-    project = panel.applyPresetById(DEFAULT_PRESET) ?? createProject(doc, label);
+    project = panel.applyPresetById(chosen) ?? createProject(doc, label);
     panel.setProject(project);
+    if (layerless) {
+      panel.setHint(
+        `${label} has no PDF layers (OCGs), so the “${wanted}” preset — which styles ` +
+          `layers by name — would render a blank sheet. Showing the file as it draws itself.`,
+        {
+          label: `Apply ${wanted} anyway`,
+          onClick: () => {
+            const next = panel.applyPresetById(wanted);
+            if (next) project = next;
+          },
+        },
+      );
+    }
   }
   // Whatever we landed on is the base state: there is nothing before an open.
   panel.store.resetHistory(project);
@@ -432,16 +527,62 @@ async function loadDocument(
   // Saves were suppressed for the whole load (see `openPdf`), so the state we
   // landed on — a preset or a restored session — has nothing queued behind it.
   scheduleSessionSave();
-  void persistence.rememberDocument(hash, label, keep);
+  if (opts.remember !== false) void persistence.rememberDocument(hash, label, keep);
   document.body.dataset.session = restored ? 'restored' : 'fresh';
 
+  const pageNote = loaded.pageCount > 1 ? ` · page ${loaded.pageIndex}/${loaded.pageCount}` : '';
   panel.setStatus(
-    `${label} · ${doc.pageSize.width.toFixed(0)}×${doc.pageSize.height.toFixed(0)} pt · ` +
+    `${label}${pageNote} · ${doc.pageSize.width.toFixed(0)}×${doc.pageSize.height.toFixed(0)} pt · ` +
       `${doc.layers.length} layers · ${doc.items.length.toLocaleString()} items · ` +
       `parsed in ${timings.loadMs.toFixed(0)} ms` +
       (restored ? ' · restored your last session' : ''),
   );
   return doc;
+}
+
+/**
+ * Re-key `retained` onto `next`. Returns `null` unless *every* styled layer
+ * found a home — a partial match silently drops half the styling, and the
+ * requested preset is a better answer than that.
+ */
+function carryProject(next: PlanDocument, retained: Project): Project | null {
+  const r = retargetProject(next, retained);
+  // `total === 0` is not a failure: a sheet with no OCGs has no layer styles to
+  // lose, and carrying still preserves the background, the grade, the
+  // annotations and the labels — which is the point of "styles are per
+  // document, view is per page".
+  if (r.byId + r.byName < r.total) return null;
+  return r.project;
+}
+
+/**
+ * Show a different page of the PDF that is already open. Re-extracts from the
+ * retained bytes — no file dialog, no refetch.
+ *
+ * The *styles* are per document and the *view* is per page: a drawing set is
+ * one project whose sheets share layer names, so the project is carried across
+ * and only the pan/zoom is refitted. `remember: false` keeps the session store
+ * out of it — same file, same hash, and the saved project is the one that was
+ * already filed.
+ */
+export async function switchPage(page: number): Promise<void> {
+  if (!docBytes) return;
+  const target = Math.min(Math.max(1, Math.round(page) || 1), docPageCount);
+  if (target === docPage) return;
+  const retain = panel.store.project ?? project;
+  const bytes = docBytes.slice(0); // this copy is the one pdf.js detaches
+  try {
+    panel.setBusy(true);
+    await openPdf(bytes, docName, { page: target, retain, remember: false, restore: false });
+    await renderNow();
+  } catch (err) {
+    console.error(err);
+    panel.setStatus(`Could not open page ${target}: ${String(err)}`);
+    // The failed load detached our copy; put the UI's page number back.
+    panel.store.setPage(docPage, docPageCount);
+  } finally {
+    panel.setBusy(false);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -565,7 +706,11 @@ async function renderNow(): Promise<number> {
 /* Export                                                              */
 /* ------------------------------------------------------------------ */
 
-async function renderPngBlob(dpi: number): Promise<Blob> {
+async function renderPngBlob(
+  dpi: number,
+  /** Map this export's 0..1 into a wider run's progress (see `exportAllPresets`). */
+  scaleProgress: (fraction: number) => number = (f) => f,
+): Promise<Blob> {
   if (!doc || !project || !renderer) throw new Error('nothing loaded');
   exportAbort?.abort();
   const abort = new AbortController();
@@ -576,7 +721,7 @@ async function renderPngBlob(dpi: number): Promise<Blob> {
     const blob = await exportPngWith(renderer, project, {
       dpi,
       signal: abort.signal,
-      onProgress: (f) => panel.setBusy(true, f),
+      onProgress: (f) => panel.setBusy(true, scaleProgress(f)),
     });
     timings.exportMs = performance.now() - t0;
     timings.exportSize = [
@@ -593,12 +738,7 @@ async function renderPngBlob(dpi: number): Promise<Blob> {
 async function runExport(dpi: number): Promise<void> {
   try {
     const blob = await renderPngBlob(dpi);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `plan-${dpi}dpi.png`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    triggerDownload(blob, `plan-${dpi}dpi.png`);
     const [w, h] = timings.exportSize ?? [0, 0];
     panel.setStatus(
       `Exported ${w}×${h} px (${dpi} dpi, ${(blob.size / 1e6).toFixed(1)} MB) ` +
@@ -610,17 +750,104 @@ async function runExport(dpi: number): Promise<void> {
   }
 }
 
+/**
+ * Render one PNG per built-in preset at `dpi` and save them as a single zip.
+ *
+ * A zip rather than N downloads: Chrome silently drops a burst of same-tick
+ * `a.click()` saves, and even spaced out it is six "keep / discard" prompts for
+ * one action. `fflate` is already a dependency (the DXF export zips its
+ * rasters) and is imported lazily here for the same reason it is there — a user
+ * who never batch-exports never pays for it.
+ *
+ * Each preset is applied for real (the renderer has no "render as if"), so the
+ * user's own styling is displaced while this runs. The store's project — the
+ * freshest copy — is put back in a `finally`, together with the preset name the
+ * picker was showing.
+ *
+ * Resolves with the number of PNGs written.
+ */
+export async function exportAllPresets(dpi: number): Promise<number> {
+  if (!doc || !renderer) throw new Error('nothing loaded');
+  const ids = panel.presetIds;
+  const before = panel.store.project ?? project;
+  const beforePresetId = panel.store.get().presetId;
+  const files: Record<string, Uint8Array> = {};
+  let written = 0;
+  try {
+    for (const [i, id] of ids.entries()) {
+      panel.setStatus(`Rendering ${id} (${i + 1}/${ids.length}) at ${dpi} dpi…`);
+      const next = panel.applyPresetById(id);
+      if (!next) continue;
+      project = next;
+      // `renderPngBlob` drives the progress bar for the tiles of one preset;
+      // scale it into this preset's slice of the whole run.
+      const blob = await renderPngBlob(dpi, (f) => (i + f) / ids.length);
+      files[`plan-${id}-${dpi}dpi.png`] = new Uint8Array(await blob.arrayBuffer());
+      written++;
+    }
+    if (written === 0) throw new Error('no presets rendered');
+    const { zipSync } = await import('fflate');
+    // `level: 0` — a PNG is already deflated; re-deflating it costs seconds on
+    // a 200 dpi sheet and saves well under a percent.
+    const zipped = zipSync(files, { level: 0 });
+    const bytes = new Uint8Array(zipped.length);
+    bytes.set(zipped);
+    const blob = new Blob([bytes], { type: 'application/zip' });
+    triggerDownload(blob, `plan-presets-${dpi}dpi.zip`);
+    panel.setStatus(
+      `Exported ${written} preset${written === 1 ? '' : 's'} at ${dpi} dpi ` +
+        `(${(blob.size / 1e6).toFixed(1)} MB zip)`,
+    );
+  } catch (err) {
+    console.error(err);
+    panel.setStatus(`Export all presets failed: ${String(err)}`);
+  } finally {
+    if (before) {
+      project = before;
+      panel.setProject(before);
+    }
+    panel.store.setPresetId(beforePresetId);
+    panel.setBusy(false);
+  }
+  return written;
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
 /* ------------------------------------------------------------------ */
 /* Automation contract — used by scripts/screenshot.ts                 */
 /* ------------------------------------------------------------------ */
 
 export interface PlanRenderApi {
-  /** Load a PDF from a URL or raw bytes. Resolves once the preview is drawn. */
-  open(source: string | ArrayBuffer): Promise<void>;
+  /**
+   * Load a PDF from a URL or raw bytes. Resolves once the preview is drawn.
+   * `opts.preset` picks the styling it opens with (`null` = none at all).
+   */
+  open(source: string | ArrayBuffer, opts?: { preset?: string | null }): Promise<void>;
   /** Apply a named preset (e.g. `'moody'`). Resolves once redrawn. */
   applyPreset(name: string): Promise<void>;
   /** Render at `dpi` and return a PNG data URL. */
   exportPng(dpi: number): Promise<string>;
+  /** Render every built-in preset at `dpi` into one zip. Resolves with the count. */
+  exportAllPresets(dpi: number): Promise<number>;
+  /**
+   * Switch to another page of the open PDF (1-based). Resolves once redrawn.
+   * A no-op when nothing is loaded or that page is already showing.
+   */
+  setPage(page: number): Promise<void>;
+  /** Pages in the open PDF (1 when unknown). */
+  readonly pageCount: number;
+  /** 1-based page currently extracted. */
+  readonly pageIndex: number;
+  /** Text labels on the sheet, as the project carries them. */
+  readonly labels: readonly unknown[];
   /** Import a serialized project (preset JSON). */
   importProject(json: string): Promise<void>;
   /** Force a full-quality repaint; resolves with the frame time in ms. */
@@ -673,8 +900,8 @@ export interface PlanRenderApi {
 }
 
 const api: PlanRenderApi = {
-  async open(source) {
-    await openPdf(source);
+  async open(source, opts) {
+    await openPdf(source, undefined, { preset: opts?.preset });
     await renderNow();
   },
 
@@ -688,6 +915,22 @@ const api: PlanRenderApi = {
   async exportPng(dpi) {
     const blob = await renderPngBlob(dpi);
     return await blobToDataUrl(blob);
+  },
+
+  exportAllPresets,
+
+  async setPage(page) {
+    await switchPage(page);
+  },
+
+  get pageCount() {
+    return docPageCount;
+  },
+  get pageIndex() {
+    return docPage;
+  },
+  get labels() {
+    return panel.store.labels();
   },
 
   async importProject(json) {
@@ -810,8 +1053,31 @@ function wantsSample(): boolean {
   return import.meta.env.DEV;
 }
 
+/**
+ * `?preset=<id>` picks the styling the auto-loaded sample opens with —
+ * `?sample=1&preset=original` boots straight into the unstyled plan, which is
+ * how a reviewer sees what the file actually contains.
+ *
+ * Returns `undefined` when the param is absent, which is what keeps
+ * `scripts/screenshot.ts` (plain `?sample=1`) on Moody and its reference PNG
+ * byte-stable.
+ */
+function requestedPreset(): string | undefined {
+  const q = new URLSearchParams(location.search).get('preset');
+  return q === null || q === '' ? undefined : q;
+}
+
+/** `?page=<n>` opens a multi-page PDF on that sheet. 1-based, clamped. */
+function requestedPage(): number | undefined {
+  const q = Number(new URLSearchParams(location.search).get('page'));
+  return Number.isFinite(q) && q >= 1 ? Math.round(q) : undefined;
+}
+
 if (wantsSample()) {
-  void openPdf(SAMPLE_URL, 'tloris.pdf').catch((err: unknown) => {
+  void openPdf(SAMPLE_URL, 'tloris.pdf', {
+    preset: requestedPreset(),
+    page: requestedPage(),
+  }).catch((err: unknown) => {
     panel.setStatus(`Failed to load ${SAMPLE_URL}: ${String(err)}`);
     console.error(err);
   });

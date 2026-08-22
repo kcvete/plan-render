@@ -43,10 +43,13 @@ import {
   type SymbolStyle,
   type TextHaloStyle,
   type TextStyle,
+  type TextLabel,
   type TextureId,
 } from '../types';
+import { defaultLabels, normalizeLabels } from './labels';
 
 export type { DeepPartial };
+export { createLabel, defaultLabels, labelBox, labelBoxExit, labelText, newLabelId } from './labels';
 
 export function defaultShadow(): ShadowStyle {
   return { enabled: false, blur: 6, offsetX: 3, offsetY: 4, color: '#000000', opacity: 0.35 };
@@ -342,6 +345,7 @@ export function defaultAnnotations(page: PageSize = DEFAULT_ANNOTATION_PAGE): An
     north: defaultNorthArrow(page),
     scaleBar: defaultScaleBar(page),
     legend: defaultLegend(page),
+    labels: defaultLabels(),
   };
 }
 
@@ -369,6 +373,10 @@ export function resolveAnnotations(
       labels: { ...(merged.legend.labels ?? {}) },
       hidden: [...(merged.legend.hidden ?? [])],
     },
+    // Copied, not aliased: a preset is a module-level constant and the store
+    // hands this straight to `mergeStyle`, which would otherwise let an edit
+    // write back into it.
+    labels: (merged.labels ?? []).map((l: TextLabel) => ({ ...l })),
   };
 }
 
@@ -506,6 +514,7 @@ export function normalizeAnnotations(
     north: { ...merged.north, style: normalizeNorthStyle(merged.north.style) },
     scaleBar: { ...merged.scaleBar, segments: clampInt(merged.scaleBar.segments, 1, 20, 4) },
     legend: { ...merged.legend, columns: clampInt(merged.legend.columns, 1, 6, 1), labels, hidden },
+    labels: normalizeLabels(merged.labels),
   };
 }
 

@@ -134,10 +134,8 @@ async function main(): Promise<void> {
   }
 }
 
-declare global {
-  interface Window {
-    engineTest: { run(): Promise<EngineReport> };
-  }
-}
+// `window.engineTest` is declared by `scripts/engine-page.ts`, which is in the
+// same program — a second declaration here would only have to be kept in step
+// with it, and TypeScript rejects the two if they ever drift.
 
 await main();

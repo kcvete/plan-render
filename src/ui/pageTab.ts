@@ -15,6 +15,7 @@
  * viewport's own pan handler, and `Escape` cancels it.
  */
 
+import { LEADER_OFFSET_PT, MAX_LABEL_FONT_PT, MAX_LABEL_HALO_PT, MIN_LABEL_FONT_PT } from '../core/labels';
 import {
   legendEntries,
   metresPerPoint,
@@ -24,10 +25,12 @@ import {
 import { formatMetres, legendBox, planScaleBar } from '../engine/annotations';
 import type {
   AnnotationSettings,
+  LeaderStyle,
   LegendEntry,
   NorthArrowStyle,
   PageSize,
   Project,
+  TextLabel,
 } from '../types';
 import { checkbox, colorInput, row, section, select, slider, wideRow } from './controls';
 import { clear, el, on } from './dom';
@@ -621,8 +624,171 @@ export function createAnnotationPanel(store: Store): AnnotationPanel {
     }
   });
 
+
+  /* ---------------- text labels ---------------- */
+  /*
+   * The list is the control: a label is placed on the *canvas* (the `A` tool),
+   * so this block edits whichever one is selected rather than offering a
+   * "position" pair of sliders nobody would use. `buildLabelList` is the one
+   * subtree that rebuilds on its own — adding or deleting a label changes its
+   * shape, which the "sync, don't rebuild" discipline cannot express.
+   */
+
+  const labelSec = section('Text labels', { open: false });
+  const labelList = el('div', { class: 'pr-label-list' });
+  const labelEmpty = el('p', {
+    class: 'pr-hint',
+    text: 'Press A (or the Label button on the plan) and click where the label goes.',
+  });
+  const labelEditor = el('div', { class: 'pr-label-editor' });
+  labelEditor.hidden = true;
+
+  const labels = (): readonly TextLabel[] => settings().labels;
+  /** Rewrite one field of the selected label. */
+  const patchLabel = (patch: Partial<TextLabel>, continuous = false): void => {
+    const id = store.get().selectedLabelId;
+    if (id) store.updateLabel(id, patch, { continuous });
+  };
+
+  const labelText = el('input', {
+    class: 'pr-text',
+    attrs: { type: 'text', spellcheck: 'false', placeholder: 'Label' },
+  });
+  on(labelText, 'input', () => patchLabel({ text: labelText.value }, true));
+  on(labelText, 'change', () => patchLabel({ text: labelText.value }));
+
+  const labelSize = slider({
+    min: MIN_LABEL_FONT_PT,
+    max: MAX_LABEL_FONT_PT,
+    step: 0.5,
+    value: 14,
+    suffix: 'pt',
+    onChange: (v, c) => patchLabel({ fontSize: v }, c),
+  });
+  const labelColor = colorInput('#2f3630', (v, c) => patchLabel({ color: v }, c));
+  const labelBold = checkbox('Bold', false, (v) => patchLabel({ bold: v }));
+  const labelAlign = select(
+    [
+      ['left', 'Left'],
+      ['center', 'Centre'],
+      ['right', 'Right'],
+    ] as const,
+    'left',
+    (v) => patchLabel({ align: v }),
+  );
+  const labelHalo = slider({
+    min: 0,
+    max: MAX_LABEL_HALO_PT,
+    step: 0.1,
+    value: 0,
+    suffix: 'pt',
+    onChange: (v, c) => patchLabel({ halo: v }, c),
+  });
+  const labelOpacity = slider({
+    min: 0,
+    max: 1,
+    step: 0.01,
+    value: 1,
+    onChange: (v, c) => patchLabel({ opacity: v }, c),
+  });
+  const labelLeader = checkbox('Leader line', false, (v) => {
+    const current = store.selectedLabel();
+    if (!current) return;
+    patchLabel({
+      leader: v
+        ? { x: current.x + LEADER_OFFSET_PT, y: current.y + LEADER_OFFSET_PT }
+        : null,
+    });
+  });
+  const labelLeaderStyle = select(
+    [
+      ['arrow', 'Arrow'],
+      ['line', 'Plain line'],
+      ['dot', 'Dot'],
+    ] as const satisfies readonly (readonly [LeaderStyle, string])[],
+    'arrow',
+    (v) => patchLabel({ leaderStyle: v }),
+  );
+  const labelDelete = el('button', {
+    class: 'pr-btn pr-btn-danger',
+    text: 'Delete label',
+    attrs: { type: 'button' },
+  });
+  on(labelDelete, 'click', () => {
+    const id = store.get().selectedLabelId;
+    if (id) store.removeLabel(id);
+  });
+
+  labelEditor.append(
+    row('Text', labelText),
+    row('Size', labelSize.el),
+    row('Colour', labelColor.el),
+    row('Weight', labelBold.el),
+    row('Anchor', labelAlign.el, 'Which end of the run the placed point is.'),
+    row('Halo', labelHalo.el, 'Paper-coloured outline, so the label survives a busy ground.'),
+    row('Opacity', labelOpacity.el),
+    row('Leader', labelLeader.el, 'Drag its head on the plan to aim it.'),
+    row('Leader end', labelLeaderStyle.el),
+    wideRow(labelDelete),
+  );
+  labelSec.body.append(wideRow(labelEmpty), wideRow(labelList), labelEditor);
+
+  /** One clickable row per label — the selection this block edits. */
+  function buildLabelList(): void {
+    clear(labelList);
+    const list = labels();
+    const selected = store.get().selectedLabelId;
+    labelEmpty.hidden = list.length > 0;
+    for (const a of list) {
+      const rowEl = el(
+        'div',
+        { class: 'pr-label-row', title: `${a.x.toFixed(0)}, ${a.y.toFixed(0)} pt` },
+        el('span', { class: 'pr-label-row-text', text: a.text || '(empty)' }),
+        el('span', { class: 'pr-hint', text: `${a.fontSize.toFixed(0)} pt` }),
+      );
+      rowEl.classList.toggle('is-selected', a.id === selected);
+      on(rowEl, 'click', () => store.selectLabel(a.id));
+      labelList.appendChild(rowEl);
+    }
+  }
+
+  /** What the list was built for, so a pure move does not rebuild it. */
+  let builtLabelKey = '';
+  /** Previous selection, so the section opens on a *change* and not on every sync. */
+  let lastSelectedLabel: string | null = null;
+
+  syncers.push(() => {
+    const list = labels();
+    const selected = store.get().selectedLabelId;
+    if (selected && selected !== lastSelectedLabel) {
+      // Placing or clicking a label has to reveal its controls — otherwise the
+      // canvas gesture appears to do nothing. Only on a change, so a user who
+      // collapses the section can keep it collapsed.
+      labelSec.setOpen(true);
+    }
+    lastSelectedLabel = selected;
+    const key = `${list.map((a) => `${a.id}:${a.text}:${a.fontSize}`).join('|')}#${selected ?? ''}`;
+    if (key !== builtLabelKey) {
+      builtLabelKey = key;
+      buildLabelList();
+    }
+    const current = list.find((a) => a.id === selected) ?? null;
+    labelEditor.hidden = current === null;
+    labelSec.setBadge(list.length > 0 ? String(list.length) : null);
+    if (!current) return;
+    if (document.activeElement !== labelText) labelText.value = current.text;
+    labelSize.set(current.fontSize);
+    labelColor.set(current.color);
+    labelBold.set(current.bold);
+    labelAlign.set(current.align);
+    labelHalo.set(current.halo);
+    labelOpacity.set(current.opacity);
+    labelLeader.set(current.leader !== null);
+    labelLeaderStyle.el.hidden = current.leader === null;
+  });
+
   return {
-    els: [scaleSec.el, northSec.el, barSec.el, legendSec.el],
+    els: [scaleSec.el, northSec.el, barSec.el, legendSec.el, labelSec.el],
     sync() {
       for (const fn of syncers) fn();
     },

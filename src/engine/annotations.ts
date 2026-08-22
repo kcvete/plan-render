@@ -29,6 +29,7 @@
  * colour), the DXF writes an `IMAGE`.
  */
 
+import { labelBox, labelBoxExit, labelText } from '../core/labels';
 import {
   legendEntries,
   metresPerPoint,
@@ -41,10 +42,12 @@ import type {
   LegendEntry,
   LegendSettings,
   NorthArrowSettings,
+  PageSize,
   PlanDocument,
   PlanScale,
   Project,
   ScaleBarSettings,
+  TextLabel,
   TreeSprite,
 } from '../types';
 
@@ -119,6 +122,16 @@ export interface AnnotText {
   bold?: boolean;
   /** Degrees clockwise about the anchor. */
   rotation?: number;
+  /**
+   * Paper-coloured outline drawn behind the glyphs so the run survives a busy
+   * ground. `width` is the *visible* halo in page pt — a stroke straddles the
+   * glyph outline, so each back-end doubles it.
+   *
+   * Canvas strokes the text, PDF re-emits the run in text rendering mode 1
+   * (stroke only) underneath. DXF has no such thing and drops it; a `TEXT`
+   * entity in CAD is not a picture and nobody expects the halo there.
+   */
+  halo?: { color: string; width: number };
 }
 
 /** A legend row's material chip — resolved per back-end. See the file header. */
@@ -141,6 +154,8 @@ export interface AnnotationParts {
   north: AnnotShape[];
   scaleBar: AnnotShape[];
   legend: AnnotShape[];
+  /** Free text labels, drawn last so they sit on top of the other furniture. */
+  labels: AnnotShape[];
   entries: LegendEntry[];
   settings: AnnotationSettings;
   scale: PlanScale;
@@ -419,20 +434,67 @@ export interface LegendBox {
   h: number;
   /** Rows per column, after the column split. */
   rows: number;
+  /** Entries that actually fit and are drawn. */
+  visible: number;
+  /** Entries dropped because the card would have run off the sheet. */
+  truncated: number;
 }
 
-/** The card rectangle a legend occupies, page pt. */
-export function legendBox(settings: LegendSettings, entryCount: number): LegendBox {
+/**
+ * The card rectangle a legend occupies, page pt.
+ *
+ * When `page` is given the card is **kept on the sheet**. Font size, row height
+ * and column width are all live sliders whose upper bounds are a fraction of
+ * the page, so a legend with seventeen rows at 40 pt is a card several times
+ * taller than the drawing — it used to run straight off the bottom edge, taking
+ * most of its own rows with it and leaving no hint that anything was missing.
+ * So: the origin is pulled back until the card fits (never past the top-left
+ * margin), and if it still does not fit, the row count is cut to what the sheet
+ * can hold and the overflow is reported as {@link LegendBox.truncated} — which
+ * {@link legendShapes} prints as a `+N more` line rather than silently dropping.
+ *
+ * Without `page` the behaviour is exactly what it was, so a caller that only
+ * wants the un-clamped size (the inspector's "card 260 × 190 pt" note) gets it.
+ */
+export function legendBox(
+  settings: LegendSettings,
+  entryCount: number,
+  page?: PageSize,
+): LegendBox {
   const columns = Math.max(1, Math.round(settings.columns));
-  const rows = Math.max(1, Math.ceil(entryCount / columns));
   const pad = settings.card.enabled ? settings.card.padding : 0;
   const titleH = settings.title.trim() === '' ? 0 : settings.fontSize * 2;
+  const rowHeight = Math.max(1e-3, settings.rowHeight);
+  const w = columns * settings.columnWidth + pad * 2;
+
+  let rows = Math.max(1, Math.ceil(entryCount / columns));
+  let visible = entryCount;
+  let truncated = 0;
+  let x = settings.x;
+  let y = settings.y;
+
+  if (page && page.width > 0 && page.height > 0) {
+    // A "+N more" line needs a row of its own once anything is dropped.
+    const chrome = titleH + pad * 2;
+    const maxRows = Math.max(1, Math.floor((page.height - chrome) / rowHeight));
+    if (rows > maxRows) {
+      rows = Math.max(1, maxRows - 1);
+      visible = Math.min(entryCount, rows * columns);
+      truncated = entryCount - visible;
+    }
+    const h = titleH + (rows + (truncated > 0 ? 1 : 0)) * rowHeight + pad * 2;
+    x = Math.max(0, Math.min(x, page.width - w));
+    y = Math.max(0, Math.min(y, page.height - h));
+  }
+
   return {
-    x: settings.x,
-    y: settings.y,
-    w: columns * settings.columnWidth + pad * 2,
-    h: titleH + rows * settings.rowHeight + pad * 2,
+    x,
+    y,
+    w,
+    h: titleH + (rows + (truncated > 0 ? 1 : 0)) * rowHeight + pad * 2,
     rows,
+    visible,
+    truncated,
   };
 }
 
@@ -460,9 +522,10 @@ export function fitLabel(text: string, maxWidthPt: number, fontSize: number): st
 export function legendShapes(
   settings: LegendSettings,
   entries: readonly LegendEntry[],
+  page?: PageSize,
 ): AnnotShape[] {
   if (!settings.enabled || entries.length === 0) return [];
-  const box = legendBox(settings, entries.length);
+  const box = legendBox(settings, entries.length, page);
   const pad = settings.card.enabled ? settings.card.padding : 0;
   const alpha = settings.opacity;
   const out: AnnotShape[] = [];
@@ -502,7 +565,7 @@ export function legendShapes(
 
   const gap = settings.fontSize * 0.6;
   const labelWidth = settings.columnWidth - settings.swatchWidth - gap - settings.fontSize * 0.3;
-  entries.forEach((entry, i) => {
+  entries.slice(0, box.visible).forEach((entry, i) => {
     const col = Math.floor(i / box.rows);
     const row = i % box.rows;
     const sx = contentX + col * settings.columnWidth;
@@ -529,6 +592,139 @@ export function legendShapes(
       baseline: 'middle',
     });
   });
+  if (box.truncated > 0) {
+    out.push({
+      kind: 'text',
+      x: contentX,
+      y: contentY + box.rows * settings.rowHeight + settings.rowHeight / 2,
+      text: `+${box.truncated} more`,
+      size: settings.fontSize,
+      color: settings.color,
+      alpha: alpha * 0.7,
+      align: 'left',
+      baseline: 'middle',
+    });
+  }
+  return out;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Text labels                                                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One user-placed label as vector IR: the leader (halo pass, ink pass, head),
+ * then the text itself.
+ *
+ * Everything is a primitive the three back-ends already know, which is the
+ * whole reason labels live in the annotation system: the leader is an
+ * {@link AnnotPoly}, the arrowhead a closed filled one, the dot an
+ * {@link AnnotCircle}, and the run an {@link AnnotText} carrying its halo. No
+ * exporter grew a special case.
+ *
+ * `haloColor` is the sheet's background colour, so the halo reads as paper
+ * showing through rather than as an outline drawn round the glyphs.
+ */
+export function labelShapes(
+  labels: readonly TextLabel[],
+  haloColor = '#ffffff',
+): AnnotShape[] {
+  const out: AnnotShape[] = [];
+  for (const a of labels) {
+    if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) continue;
+    const alpha = Math.max(0, Math.min(1, a.opacity));
+    if (alpha <= 0) continue;
+    const halo = Math.max(0, a.halo);
+    const size = Math.max(0.5, a.fontSize);
+    const box = labelBox(a);
+
+    // Leader first: it runs *under* the text, so the halo cuts it back cleanly
+    // at the label's edge.
+    if (a.leader && Number.isFinite(a.leader.x) && Number.isFinite(a.leader.y)) {
+      const start = labelBoxExit(box, a.leader.x, a.leader.y);
+      // `null` = the target sits inside the label; there is nothing to point at.
+      if (start) {
+        const width = Math.max(size * 0.075, 0.4);
+        const head = Math.max(size * 0.55, 1);
+        const dx = a.leader.x - start.x;
+        const dy = a.leader.y - start.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len;
+        const uy = dy / len;
+        // The tail stops short of the tip so the line does not poke out of the
+        // arrowhead.
+        const tipBack = a.leaderStyle === 'arrow' ? head * 0.9 : 0;
+        const points = [start.x, start.y, a.leader.x - ux * tipBack, a.leader.y - uy * tipBack];
+        if (halo > 0) {
+          out.push({
+            kind: 'poly',
+            points,
+            closed: false,
+            fill: null,
+            stroke: haloColor,
+            width: width + halo * 2,
+            alpha,
+          });
+        }
+        out.push({
+          kind: 'poly',
+          points,
+          closed: false,
+          fill: null,
+          stroke: a.color,
+          width,
+          alpha,
+        });
+        if (a.leaderStyle === 'arrow') {
+          const wing = head * 0.42;
+          out.push({
+            kind: 'poly',
+            points: [
+              a.leader.x,
+              a.leader.y,
+              a.leader.x - ux * head - uy * wing,
+              a.leader.y - uy * head + ux * wing,
+              a.leader.x - ux * head + uy * wing,
+              a.leader.y - uy * head - ux * wing,
+            ],
+            closed: true,
+            fill: a.color,
+            stroke: halo > 0 ? haloColor : null,
+            width: halo * 2,
+            alpha,
+          });
+        } else if (a.leaderStyle === 'dot') {
+          out.push({
+            kind: 'circle',
+            cx: a.leader.x,
+            cy: a.leader.y,
+            r: Math.max(size * 0.18, 0.4),
+            fill: a.color,
+            stroke: halo > 0 ? haloColor : null,
+            width: halo * 2,
+            alpha,
+          });
+        }
+      }
+    }
+
+    const text = labelText(a);
+    if (text === '') continue;
+    out.push({
+      kind: 'text',
+      x: a.x,
+      y: a.y,
+      text,
+      size,
+      color: a.color,
+      alpha,
+      align: a.align,
+      baseline: 'middle',
+      bold: a.bold,
+      halo: halo > 0 ? { color: haloColor, width: halo } : undefined,
+    });
+  }
   return out;
 }
 
@@ -544,23 +740,27 @@ export function buildAnnotations(doc: PlanDocument, project: Project): Annotatio
   return {
     north: northArrowShapes(settings.north),
     scaleBar: scaleBarShapes(settings.scaleBar, scale),
-    legend: legendShapes(settings.legend, entries),
+    legend: legendShapes(settings.legend, entries, doc.pageSize),
+    // The halo is the paper showing through, so it takes the sheet's own
+    // background colour — a white halo on the night preset would read as an
+    // outline round every label.
+    labels: labelShapes(settings.labels, project.background.color),
     entries,
     settings,
     scale,
   };
 }
 
-/** All three, flattened in draw order. */
+/** All four, flattened in draw order. */
 export function annotationShapes(doc: PlanDocument, project: Project): AnnotShape[] {
   const parts = buildAnnotations(doc, project);
-  return [...parts.legend, ...parts.scaleBar, ...parts.north];
+  return [...parts.legend, ...parts.scaleBar, ...parts.north, ...parts.labels];
 }
 
 /** True when the project draws no annotations at all — the usual case. */
 export function hasAnnotations(project: Project, doc: PlanDocument): boolean {
   const a = resolveAnnotations(project, doc.pageSize);
-  return a.north.enabled || a.scaleBar.enabled || a.legend.enabled;
+  return a.north.enabled || a.scaleBar.enabled || a.legend.enabled || a.labels.length > 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -764,10 +964,18 @@ function drawShape(ctx: Ctx2D, shape: AnnotShape, assets: SwatchAssets): void {
       if (shape.rotation) {
         ctx.translate(shape.x, shape.y);
         ctx.rotate((shape.rotation * Math.PI) / 180);
-        ctx.fillText(shape.text, 0, 0);
-      } else {
-        ctx.fillText(shape.text, shape.x, shape.y);
       }
+      const tx = shape.rotation ? 0 : shape.x;
+      const ty = shape.rotation ? 0 : shape.y;
+      if (shape.halo && shape.halo.width > 0) {
+        ctx.strokeStyle = shape.halo.color;
+        // A stroke straddles the glyph outline, so half of it is eaten by the
+        // fill — double the width to get `width` pt of visible paper.
+        ctx.lineWidth = shape.halo.width * 2;
+        ctx.lineJoin = 'round';
+        ctx.strokeText(shape.text, tx, ty);
+      }
+      ctx.fillText(shape.text, tx, ty);
       ctx.restore();
       return;
     }

@@ -66,6 +66,8 @@ import {
   passTextureSeed,
   peekTexture,
   peekTreeSprites,
+  textureReady,
+  treeSpritesReady,
   resolveTintMode,
   textureSizeFor,
   tintTexture,
@@ -1177,7 +1179,12 @@ export class PlanRenderer implements Renderer {
         let base: ImageBitmap | null = null;
         if (preview || allowStale) {
           base = peekTexture(req);
-          if (base && base.width !== size) exactPending.push(getTexture(req));
+          // "Not the exact request yet", not "not `size` px wide": a provider
+          // is not obliged to return the size it was asked for (an imported
+          // tile is stored at ≤1024 and only ever resampled), and asking about
+          // the pixels made the repaint-when-ready handshake in `main.ts` loop
+          // forever for such an asset. See `textureReady`.
+          if (base && !textureReady(req)) exactPending.push(getTexture(req));
         }
         base ??= await getTexture(req);
         texture =
@@ -1205,7 +1212,8 @@ export class PlanRenderer implements Renderer {
         let ready: readonly TreeSprite[] | null = null;
         if (preview || allowStale) {
           ready = peekTreeSprites(req);
-          if (ready && ready[0] && ready[0].canopy.width !== req.size) exactPending.push(getTreeSprites(req));
+          // Same termination rule as the texture above.
+          if (ready && !treeSpritesReady(req)) exactPending.push(getTreeSprites(req));
         }
         sprites = ready ?? (await getTreeSprites(req));
       }

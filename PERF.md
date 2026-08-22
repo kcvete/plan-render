@@ -335,3 +335,60 @@ roughly as much painting as it adds — everything outside the boundary is still
 drawn, but into a buffer that is then masked, and the layers that used to run
 edge to edge (the 43k hatch strokes, the contours) no longer pay for the paper
 beyond the plate at composite time.
+
+## Tiled vs single-canvas in blurred areas (2026-08-22)
+
+A render above `maxTile` (8192 px by default) is cut into tiles, and the
+question is whether the seams show. `npm run test:engine` has always asserted
+they do not — but at **30 dpi over the whole sheet**, where a blur sigma is a
+couple of pixels and any drift hides inside the antialiasing. So the check was
+re-run where people actually export: `npm run tile-blur` drives
+`scripts/engine-page.html`'s second entry point (`window.engineTest.tileBlur()`)
+over a 1200 × 900 pt window at **200 dpi** — 3333 × 2500 px, several tiles wide
+at `maxTile 1024` — and does it twice: once with the preset's blur on
+(`effects.feather`, inner/drop shadows, the clip feather and its site shadow),
+once with every one of them switched off.
+
+| 200 dpi, 3333 × 2500 px window | max Δ | mean Δ | px over Δ16 | of the window |
+| --- | --- | --- | --- | --- |
+| `maxTile 1024`, blur **on** | 26 | 0.0110 | 142 | 0.0017 % |
+| `maxTile 1024`, blur **off** | 20 | 0.0056 | 4 | 0.0000 % |
+| `maxTile 512`, blur **on** | 26 | 0.0129 | 143 | 0.0017 % |
+| `maxTile 512`, blur **off** | 22 | 0.0074 | 5 | 0.0001 % |
+
+**Blur is the cause, and the amount is 142 pixels in 8.3 million.** Switching
+the blur off drops the affected count by ~35× and leaves only the handful of
+antialiasing pixels a tiled render has always differed by. Halving the tile —
+twice as many seams — does not move the number, which says the drift is *not*
+proportional to seam length.
+
+### Why it happens
+
+`BlurBackend.blurInto` blurs at a reduced resolution once the sigma passes
+`MAX_SIGMA_PER_LEVEL` (18 px): it minifies by `level`, blurs, and magnifies
+back (`src/engine/blur.ts`). At 200 dpi a 9 pt drop shadow is a 25 px sigma, so
+`level` is 2 and the path is live. The minification grid is anchored to the
+**tile buffer's** origin — `lw = round(w / level)` over the padded tile — not to
+the page. Two tiles covering the same blurred edge therefore sample opposite
+2 × 2 phases, and the magnified result differs by a fraction of a level on that
+edge. `out/tile-blur/blur-on-diff.png` (amplified ×8) shows exactly that: a
+faint tracery on the feathered polygon boundaries and one faint band on the
+seam, nothing else.
+
+### Why it is not fixed
+
+The fix is real and known — anchor the downsample grid to the page by offsetting
+the source read by `tileOriginPx mod level`. It is not a hundred lines. It
+means adding an origin to the `BlurBackend.blurInto` contract, honouring it in
+*both* back-ends (a texel offset in the WebGL2 blit pass, and the `ctx.filter` /
+box-blur path in the Canvas2D fallback, which has no equivalent knob and would
+need its own minification), and threading it through all six call sites in
+`effects.ts` and `clip.ts` — each of which blurs a *scratch* buffer whose
+relationship to the page differs (a mask, an inverted mask, an offset shadow).
+That is the hottest path in the engine, and the payoff is 142 pixels at Δ26/255
+on a feathered edge, which no eye and no printer resolves.
+
+Recorded rather than fixed. Re-measure with `npm run tile-blur` if a future
+preset pushes sigmas much higher (`level` 4 and 8 exist), or if the Canvas2D
+fallback ever becomes the default back-end — its blur is a different
+approximation and this measurement does not cover it.

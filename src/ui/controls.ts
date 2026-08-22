@@ -342,9 +342,16 @@ export function blendSelect(value: BlendMode, onChange: Change<BlendMode>): Cont
 /**
  * One document-level listener closes every open texture menu, so rebuilding the
  * inspector cannot accumulate listeners.
+ *
+ * Idempotent and exported: `inspector.ts` builds its own `.pr-tex` pickers (the
+ * imported-asset ones, which need a delete affordance this module has no
+ * business knowing about) and shares this closer rather than adding a
+ * `document.body` listener per control — the inspector rebuilds its whole tree
+ * on every selection change, so a per-control global listener is a leak that
+ * grows with every click on the layer list.
  */
 let menuCloserInstalled = false;
-function installMenuCloser(): void {
+export function installMenuCloser(): void {
   if (menuCloserInstalled) return;
   menuCloserInstalled = true;
   document.addEventListener('pointerdown', (ev) => {
