@@ -19,7 +19,6 @@ import {
   serializeProject,
   type RetargetResult,
 } from '../core/project';
-import { exportLayeredPdfReport } from '../export/pdfExport';
 import type { Project } from '../types';
 import { downloadBlob, el, icon, on } from './dom';
 import { requestRecentPanel } from './persist';
@@ -428,6 +427,9 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     store.setStatus(`Writing layered PDF at ${dpi} dpi…`);
     const started = performance.now();
     try {
+      // Lazy so pdf-lib (431 kB raw / 178 kB gzip) stays out of the initial
+      // bundle -- the DXF button below does the same for its writer.
+      const { exportLayeredPdfReport } = await import('../export/pdfExport');
       const report = await exportLayeredPdfReport(doc, project, {
         dpi,
         onProgress: (f) => store.setBusy(true, f),
