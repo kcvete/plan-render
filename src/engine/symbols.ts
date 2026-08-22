@@ -497,10 +497,41 @@ export function poissonInRings(
 /* Drawing                                                             */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Canopy-radius bands the sprite bitmap size is quantised onto, page pt.
+ *
+ * A sprite set is cached by `(set, seed, size, count)`, and synthesising one is
+ * the single most expensive thing the asset worker does — 14 variants at 512²,
+ * canopy plus shadow, is 29 MB of pixels. The Moody preset asks for crowns from
+ * *two* places: `vegetacija` plants individual trees at an effective radius of
+ * 39 pt (`plan.maxRadius` 25.3 × scale 1.2 × 1.3 for jitter) and the
+ * `sh-forest` rule scatters a stand at 29 pt. Only 1.38× apart — but that
+ * straddles a rung of the power-of-two ladder often enough to ask for two
+ * different bitmap sizes at four of nine sampled zoom levels, which is why a
+ * new zoom bucket could queue **two** synthesis jobs and the quiet
+ * exact-resolution repaint behind a wheel gesture arrived half a second to a
+ * second later rather than 25 ms later.
+ *
+ * Snapping the radius to a 4× ladder first puts both in the same band at every
+ * zoom level. That is half the fix: the *sizes* now always agree. The other
+ * half is in the preset, which gives `sh-forest` the same `symbols.seed` as
+ * `vegetacija` — without it the two are separate cache entries whatever their
+ * size. Together they collapse to one job, one bitmap set, and the two cannot
+ * evict each other because there is only one of them.
+ *
+ * The cost is that a preset whose canopies sit just under a band edge gets a
+ * sprite up to twice the resolution it needs — a memory trade, not a quality
+ * one, and the 512² cap still bounds it.
+ */
+const SPRITE_RADIUS_BANDS_PT = [16, 64, 256] as const;
+
 /** Power-of-two sprite bitmap size that keeps the biggest canopy crisp. */
 export function spriteSizeFor(plan: SymbolPlan, symbols: SymbolStyle, pxPerPt: number): number {
   const radiusPt = plan.maxRadius * symbols.scale * (1 + symbols.scaleJitter);
-  const wanted = radiusPt * 2 * pxPerPt * 1.15;
+  const band =
+    SPRITE_RADIUS_BANDS_PT.find((edge) => radiusPt <= edge) ??
+    SPRITE_RADIUS_BANDS_PT[SPRITE_RADIUS_BANDS_PT.length - 1];
+  const wanted = (band as number) * 2 * pxPerPt * 1.15;
   const pow2 = 1 << Math.max(5, Math.round(Math.log2(Math.max(32, wanted))));
   return Math.min(512, pow2);
 }

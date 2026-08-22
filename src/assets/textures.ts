@@ -157,12 +157,11 @@ function scratches(
 /* ------------------------------------------------------------------ */
 
 /**
- * The hero ground texture — light sage/olive mottle matching
- * `samples/ref-texture.png`: big cloudy patches, a tighter secondary mottle,
- * darker weathered veins, fine grain and a few faint scratches.
+ * Cloudy mottle, shared by the dark `moody-green` variant.
  *
- * `contrast` is turned up for the dark `moody-green` variant, which shares the
- * structure but not the palette.
+ * `sage` itself no longer uses this — see {@link sageGroundCoarse}, which is
+ * the same idea at roughly 2.5× the tone amplitude. Keeping the mild version
+ * here keeps the night background exactly as it was.
  */
 function sageCoarse(contrast: number) {
   return (u: number, v: number, seed: number): number => {
@@ -190,6 +189,82 @@ function sageCoarse(contrast: number) {
       contrast * 0.26 * Math.pow(clamp(veins, 0, 1), 5)
     );
   };
+}
+
+/**
+ * The hero ground texture's structure — `samples/ref-final.png` read as a
+ * tone field rather than as a colour.
+ *
+ * The previous recipe was measurably flat: a 512² tile came out at mean
+ * luminance 157 with a standard deviation of **5.2**, and once the render's
+ * washes had knocked that back the open meadow was a near-uniform 168 ± 13,
+ * with the little variation it had coming almost entirely from the layer's
+ * per-pixel grain. The reference is nothing like that — its meadow carries
+ * broad shaded lobes you can see from across the room, and the ground reads
+ * as *ground* because of them.
+ *
+ * So: **two cloud scales, both domain-warped**, at amplitudes that actually
+ * move the ramp.
+ *
+ *  * `cloudA` (period 3, 6 octaves) is the big weather — the lobes that make
+ *    one end of a field darker than the other.
+ *  * `cloudB` (period 10, warped separately) is the second scale the brief
+ *    asks for: patches a tenth of the tile across. Warping it with its own
+ *    field rather than reusing A's keeps the two from lining up into one
+ *    lumpy gradient.
+ *  * `mottle` (period 26) breaks B's edges so it does not read as a second
+ *    gradient, and
+ *  * `veins` is the ridged dark seam — raised to the 4th rather than the 5th
+ *    power so the seams read as weathering, not as hairlines.
+ *
+ * The sum has a standard deviation of ~0.19 in tone, against ~0.08 before,
+ * and clips a percent or so at each end on purpose: a meadow wants a few
+ * patches that bottom out in the shadow colour, and the ramp's `dark` /
+ * `light` are chosen to be pleasant places to clip.
+ *
+ * **Why the weight sits on `cloudB`, not `cloudA`.** The first cut of this
+ * put 0.85 on the period-3 lobes, which is where a photographed meadow's
+ * energy actually is — and the render came back with a visible chequerboard.
+ * A texture tile repeats; the *lowest* frequency in it is the one that repeats
+ * legibly, because the eye locks onto a big shape recurring on a lattice long
+ * before it notices a small one. At the amplitudes here that put a 15-unit
+ * luminance lobe on a 179 pt grid across the whole site. Broad weather in a
+ * tiling texture has to come from a bigger tile (`fill.scale`, which the Moody
+ * preset now sets to 1.2 for `območje` — a 614 pt tile, four repeats across the
+ * site instead of fourteen), not from a bigger amplitude at period 3.
+ */
+function sageGroundCoarse(u: number, v: number, seed: number): number {
+  const cloudA = warpedFbm2(u, v, {
+    periodX: 3,
+    octaves: 6,
+    gain: 0.56,
+    seed,
+    warpPeriod: 2,
+    warpStrength: 0.3,
+  });
+  const cloudB = warpedFbm2(u, v, {
+    periodX: 10,
+    octaves: 4,
+    gain: 0.5,
+    seed: seed ^ 0x51a2,
+    warpPeriod: 6,
+    warpStrength: 0.15,
+  });
+  const mottle = fbm2(u, v, { periodX: 26, octaves: 3, gain: 0.5, seed: seed ^ 0x9b04 });
+  const veins = fbm2(u, v, {
+    periodX: 11,
+    octaves: 4,
+    gain: 0.6,
+    seed: seed ^ 0x2b7d,
+    ridged: true,
+  });
+  return (
+    0.6 +
+    0.5 * cloudA +
+    0.72 * cloudB +
+    0.4 * mottle -
+    0.34 * Math.pow(clamp(veins, 0, 1), 4)
+  );
 }
 
 function sageDetail(tone: Float32Array, size: number, seed: number): void {
@@ -492,14 +567,21 @@ const canopyFine = (u: number, v: number, size: number, seed: number): number =>
 const RECIPES: Record<TextureId, Recipe> = {
   sage: {
     label: 'Sage ground',
-    description: 'Light sage/olive mottle — the reference ground texture.',
-    dark: '#7f8c66',
-    base: '#9aa882',
-    light: '#b8c4a0',
-    accent: '#b5ac78',
-    accentAmount: 0.18,
-    grain: 7,
-    coarse: sageCoarse(1),
+    description: 'Mottled sage/olive — the reference ground texture.',
+    // A wider *and* lower ramp than STYLE-NOTE's three sample colours
+    // (`#7f8c66` / `#9aa882` / `#b8c4a0`, only 56 luminance units end to end).
+    // Structure alone cannot produce a mottle the ramp has no room for: at the
+    // tone spread `sageGroundCoarse` now delivers, 56 units buy a texture with
+    // a standard deviation of ~11, and the render's washes take a quarter of
+    // that back. 99 units give a tile at 146 ± 19 and land the finished open
+    // meadow at 157 ± 21, which is the figure §6 of CONTRACTS.md now names.
+    dark: '#5d6b43',
+    base: '#8e9c76',
+    light: '#c2cdab',
+    accent: '#ada474',
+    accentAmount: 0.2,
+    grain: 8,
+    coarse: sageGroundCoarse,
     fine: sageFine,
     detail: sageDetail,
     accentMask: sageAccent,

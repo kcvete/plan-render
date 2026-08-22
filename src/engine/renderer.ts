@@ -4,11 +4,18 @@
  * Pipeline for one output (or one tile of one output):
  *
  * ```
- *   background  →  layer 0 … layer n  →  grain + vignette  →  post grade
+ *   background  →  pass 0 … pass n  →  grain + vignette  →  post grade
  *                     │
- *                     ├─ no effects, opacity 1  → painted straight onto the tile
+ *                     ├─ no effects, opacity 1  → straight onto the tile…
+ *                     │                           …or, when the pass is heavy
+ *                     │                           and paints `source-over`,
+ *                     │                           into a cacheable buffer
  *                     └─ otherwise              → own buffer → effects → composite
  * ```
+ *
+ * A *pass* is a layer, or one of its colour sub-rules; see {@link LayerPass}
+ * and {@link PlanRenderer.passesFor}, which is also where a rule's items are
+ * put back into the layer's own paint order when they can be.
  *
  * Three things drive the design, all of them consequences of the sample plan
  * (47,957 items, 3370 × 2384 pt, 200 dpi = 9361 × 6622 px):
@@ -115,6 +122,66 @@ const TINT_CACHE_BYTES = 64 * 1024 * 1024;
 const TINT_CACHE_ENTRIES = 24;
 /** Symbol plans are cheap but per-`(layer, symbol style)`; a seed drag adds one each. */
 const SYMBOL_PLAN_ENTRIES = 16;
+/**
+ * How much work an *unbuffered* pass has to represent before its finished
+ * pixels are worth caching (see {@link PlanRenderer.rasterCache}).
+ *
+ * A pass with no effects paints straight onto the tile, which used to be the
+ * cheapest thing the renderer could do — and stopped being so once
+ * `vegetacija` started planting 1,090 sprites (24 ms of `drawImage` per frame
+ * on a Metal GPU) and `plastnice1m` started replaying 312 contour polylines
+ * that carry 592,192 words of path data between them (8 ms). Those two alone
+ * were most of a 40 ms warm frame. Serving them from a cached raster costs one
+ * full-viewport `drawImage` instead — ~1 ms at 1680×1050.
+ *
+ * ## Why this is an estimate and not a measurement
+ *
+ * The obvious implementation times each pass and promotes the expensive ones.
+ * It also breaks `render(p) === render(p)`: a promoted pass paints onto
+ * transparency and is composited, and while `over` is associative — so the
+ * result is the same picture — 8-bit compositing rounds, so the frame *after*
+ * the promotion differs from the frame before it by a least significant bit
+ * here and there. The engine test hashes two consecutive renders for exactly
+ * this reason, and it is right to.
+ *
+ * So the decision has to be a pure function of the pass, taken before the
+ * first frame and never revisited: every frame then goes down the same path —
+ * including an export tile, which buffers a promoted pass exactly the same way
+ * and simply throws the buffer away afterwards.
+ *
+ * ## The estimate
+ *
+ * Work is counted in *path words* — `Float32Array` entries in `PlanItem.path`
+ * — with sprites and text runs converted to the same currency by
+ * {@link SPRITE_WORK} / {@link TEXT_WORK}. Measured on the sample at
+ * 1680×1050 on a Metal GPU, one millisecond of direct painting is roughly
+ * 60,000 words:
+ *
+ * | pass | words | measured |
+ * | --- | --- | --- |
+ * | `12R` plastnice1m | 592,192 | 8 ms |
+ * | `11R#sh-hatch` | 263,226 | 5 ms |
+ * | `5R` skica (+144 labels) | 11,303 + text | 4 ms |
+ * | `15R` vegetacija (1,090 sprites) | 27,326 + sprites | 24 ms |
+ * | `13R` suhozidi | 1,807 | ~0 ms |
+ * | `5R#sk-orange` | 1,779 | ~0 ms |
+ *
+ * 150,000 words ≈ 2.5 ms is comfortably above the ~1 ms a composite costs and
+ * an order of magnitude clear of every trivial pass on the plan.
+ */
+const DIRECT_CACHE_MIN_WORK = 150_000;
+/**
+ * One sprite, in path words. A placement is two `drawImage` calls (shadow and
+ * canopy) plus a transform; `vegetacija`'s 24 ms over 1,090 placements works
+ * out at ~1,300 words each against the same 60,000-words-per-ms yardstick.
+ */
+const SPRITE_WORK = 1_300;
+/**
+ * One text run, in path words. A label is a `measureText`, a halo
+ * `strokeText` and a `fillText` in a substituted system face; `skica`'s 4 ms
+ * over 144 labels puts it near 1,600.
+ */
+const TEXT_WORK = 1_600;
 
 /* ------------------------------------------------------------------ */
 /* Per-render preparation                                              */
@@ -243,12 +310,35 @@ function layerBlend(style: LayerStyle): GlobalCompositeOperation {
   return blendToComposite(blend);
 }
 
+/**
+ * Does every mark this style makes composite `source-over`?
+ *
+ * `paintLayerBatches` takes its composite from `fill.blend` / `stroke.blend`
+ * per batch; text is drawn `source-over` unconditionally, and so are symbol
+ * sprites and the forest floor. So the two blend fields answer for the whole
+ * pass — which is what decides whether the pass may be rasterised on its own
+ * and composited later (see {@link DIRECT_CACHE_MIN_WORK}).
+ */
+function paintsSourceOver(style: LayerStyle): boolean {
+  return (
+    blendToComposite(style.fill.blend) === 'source-over' &&
+    blendToComposite(style.stroke.blend) === 'source-over'
+  );
+}
+
 /** A layer's items partitioned by the first rule that claims each. */
 interface RuleSplit {
   /** Items no rule claimed — painted by the base layer style. */
   base: PlanItem[];
   /** `ruleId` → the items that rule claimed, in paint order. */
   byRule: Map<string, PlanItem[]>;
+  /**
+   * Owner of each item, aligned with the *layer's* item array: the rule id that
+   * claimed it, or `null` for the base pass. This is what lets
+   * {@link PlanRenderer.passesFor} rebuild the layer's source order without a
+   * second match pass or a sort over 44k items.
+   */
+  owners: (string | null)[];
 }
 
 /** Identity of a rule list's *matching*, ignoring the styles. */
@@ -298,12 +388,204 @@ function splitItemsByRule(items: readonly PlanItem[], rules: readonly LayerRule[
   const byRule = new Map<string, PlanItem[]>();
   for (const rule of rules) byRule.set(rule.id, []);
   const base: PlanItem[] = [];
-  for (const item of items) {
+  const owners: (string | null)[] = new Array<string | null>(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i] as PlanItem;
     const rule = firstMatchingRule(item, rules);
+    owners[i] = rule ? rule.id : null;
     if (rule) byRule.get(rule.id)?.push(item);
     else base.push(item);
   }
-  return { base, byRule };
+  return { base, byRule, owners };
+}
+
+/**
+ * Cap on how many passes one layer's source-order interleave may produce.
+ *
+ * On the sample the colour rules line up with the content stream almost
+ * perfectly — `skica hatchi`'s four materials over 43,958 items make **15**
+ * runs, `skica` 14, `Ceste_obm_Buffer` 5, `vodotoki` 2 — because CAD writes a
+ * material out in one go. A pathological file could alternate colours per item
+ * and mint 44,000 passes, each with its own batch build and cache entry, so
+ * past this many runs the layer falls back to one pass per rule (grouped, the
+ * pre-interleave order). The fallback is a worse *picture*, not a broken one,
+ * and nothing in the sample or in any built-in preset comes near it.
+ */
+const MAX_INTERLEAVED_PASSES = 48;
+
+/**
+ * May this pass's items be mixed back into the layer's source order?
+ *
+ * Only a pass that paints **straight onto the tile** can be: one that needs a
+ * buffer has its effects applied to its own silhouette, and cutting it into
+ * source-order runs would feather (or shadow, or grain) each run separately.
+ * Symbols are excluded for a different reason — the sprite bitmap size is
+ * derived from the pass's own largest canopy (`spriteSizeFor`), so splitting a
+ * symbol pass would ask the asset worker for a different resolution per run.
+ *
+ * `hasEffects` is asked with `preview: false` on purpose. It answers "yes" to
+ * strictly more styles that way, so the pass list — and therefore every cache
+ * key derived from it — does not change shape between a preview frame and a
+ * full-quality one.
+ */
+function interleavablePass(style: LayerStyle): boolean {
+  return (
+    style.opacity >= 1 && style.symbols.mode === 'none' && !hasEffects(style.effects, false)
+  );
+}
+
+/**
+ * Do two *interleavable* styles put the same marks on the page?
+ *
+ * Narrower than {@link sameStyle} on purpose. A pass that qualifies for
+ * interleaving has no effects, full opacity and no symbols, so what
+ * `buildLayerBatches` and `paintLayerBatches` actually read is exactly these
+ * four fields. Comparing the whole tree instead would keep two runs apart over
+ * a `grainScale` that never reaches a pixel, or an unused shadow blur — and
+ * keeping them apart is not free (see {@link ownerRuns}).
+ */
+function samePaint(a: LayerStyle, b: LayerStyle): boolean {
+  return (
+    resolveFillOverride(a) === resolveFillOverride(b) &&
+    sameStyle(a.fill, b.fill) &&
+    sameStyle(a.stroke, b.stroke) &&
+    sameStyle(a.text, b.text)
+  );
+}
+
+/** One owner of a layer's items: the base pass, or one of its rules. */
+interface PassOwner {
+  /** `null` for the base pass, otherwise {@link LayerRule.id}. */
+  id: string | null;
+  style: LayerStyle;
+  items: readonly PlanItem[];
+}
+
+/** A contiguous stretch of one owner's items, in the layer's own paint order. */
+interface OwnerRun {
+  owner: PassOwner;
+  items: PlanItem[];
+}
+
+/**
+ * Rebuild the layer's paint order across a block of owners.
+ *
+ * Items belonging to owners *outside* the block are skipped without breaking a
+ * run: they paint in their own pass either before or after the whole block, so
+ * their position among the block's items is not a constraint.
+ *
+ * Adjacent runs whose owners paint the same way are merged, and the merge is
+ * what makes an inert rule *free* rather than merely cheap. Two passes that
+ * paint identical marks are not the same picture as one: `buildLayerBatches`
+ * only merges consecutive items into a shared `Path2D` **within** a pass, and
+ * two `stroke()` calls at 30% alpha darken where they overlap in a way one
+ * call over the union does not. Merging the runs back together removes the
+ * seam entirely.
+ */
+function ownerRuns(
+  items: readonly PlanItem[],
+  owners: readonly (string | null)[],
+  block: readonly PassOwner[],
+): OwnerRun[] {
+  const byId = new Map<string | null, PassOwner>();
+  for (const owner of block) byId.set(owner.id, owner);
+
+  const runs: OwnerRun[] = [];
+  let current: OwnerRun | null = null;
+  // The owner the *previous item* belonged to, which is not the same thing as
+  // `current.owner` once a run has been merged into its predecessor. Comparing
+  // against it is what keeps `samePaint` — a deep walk of two style subtrees —
+  // to one call per run boundary rather than one per item.
+  let previousOwner: PassOwner | null = null;
+  for (let i = 0; i < items.length; i++) {
+    const owner = byId.get(owners[i] ?? null);
+    if (!owner) continue;
+    if (owner !== previousOwner) {
+      const last = runs[runs.length - 1];
+      if (last && samePaint(last.owner.style, owner.style)) {
+        current = last;
+      } else {
+        current = { owner, items: [] };
+        runs.push(current);
+      }
+      previousOwner = owner;
+    }
+    (current as OwnerRun).items.push(items[i] as PlanItem);
+  }
+  return runs;
+}
+
+/** The cache key a whole owner uses when it paints as a single pass. */
+function ownerKey(layerId: string, ownerId: string | null): string {
+  return ownerId === null ? layerId : `${layerId}|#${ownerId}`;
+}
+
+/**
+ * Turn a layer's owners into the passes that actually paint.
+ *
+ * Owners that can be interleaved and sit next to each other in the grouped
+ * order form a *block*; a block is re-cut into source-order runs (see
+ * {@link ownerRuns}). Everything else emits one pass, in place — which keeps a
+ * buffered rule painting over the base pass exactly as it did before.
+ *
+ * Pass keys stay stable: an owner that produces a single run keeps the plain
+ * `layerId|#ruleId`, so a layer whose rules do not interleave (every built-in
+ * preset, as it happens — their rules all carry feather or a shadow, which
+ * makes each one a barrier) has byte-identical cache keys to before. Only an
+ * owner cut into several runs gets the `~n` ordinal, and it gets it on every
+ * run including the first, so the keys do not shift when a run appears or
+ * disappears at the front.
+ */
+function expandOwners(
+  layerId: string,
+  rulesKey: string,
+  items: readonly PlanItem[],
+  itemOwners: readonly (string | null)[],
+  owners: readonly PassOwner[],
+): LayerPass[] {
+  const passes: LayerPass[] = [];
+  const emit = (owner: PassOwner, passItems: readonly PlanItem[], ordinal: number | null): void => {
+    const base = ownerKey(layerId, owner.id);
+    passes.push({
+      layerId,
+      ruleId: owner.id,
+      key: ordinal === null ? base : `${base}~${ordinal}`,
+      rulesKey,
+      style: owner.style,
+      items: passItems,
+    });
+  };
+
+  for (let i = 0; i < owners.length; ) {
+    const owner = owners[i] as PassOwner;
+    if (!interleavablePass(owner.style)) {
+      emit(owner, owner.items, null);
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < owners.length && interleavablePass((owners[j] as PassOwner).style)) j++;
+    const block = owners.slice(i, j);
+    i = j;
+    if (block.length === 1) {
+      emit(block[0] as PassOwner, (block[0] as PassOwner).items, null);
+      continue;
+    }
+    const runs = ownerRuns(items, itemOwners, block);
+    if (runs.length > MAX_INTERLEAVED_PASSES) {
+      for (const member of block) emit(member, member.items, null);
+      continue;
+    }
+    const ordinals = new Map<PassOwner, number>();
+    const totals = new Map<PassOwner, number>();
+    for (const run of runs) totals.set(run.owner, (totals.get(run.owner) ?? 0) + 1);
+    for (const run of runs) {
+      const n = ordinals.get(run.owner) ?? 0;
+      ordinals.set(run.owner, n + 1);
+      emit(run.owner, run.items, (totals.get(run.owner) ?? 1) > 1 ? n : null);
+    }
+  }
+  return passes;
 }
 
 export interface SoloOptions {
@@ -430,6 +712,12 @@ export class PlanRenderer implements Renderer {
    */
   private readonly rasterCache = new Map<string, { key: string; canvas: AnyCanvas; bytes: number }>();
   private rasterCacheBytes = 0;
+  /**
+   * Per-pass geometry census — path words and text runs — behind
+   * {@link directWorkFor}. Depends only on the pass's items, so it survives
+   * every style edit and is rebuilt only when the rule split changes.
+   */
+  private readonly geometryWork = new Map<string, { key: string; words: number; texts: number }>();
   /** Set to `false` to disable the per-layer raster cache (tests, low memory). */
   layerCache = true;
   /**
@@ -609,6 +897,7 @@ export class PlanRenderer implements Renderer {
     this.passMemo = null;
     this.rasterCache.clear();
     this.rasterCacheBytes = 0;
+    this.geometryWork.clear();
   }
 
   /** Drop cached per-layer rasters and geometry batches (e.g. on memory pressure). */
@@ -619,6 +908,7 @@ export class PlanRenderer implements Renderer {
     this.batchCache.clear();
     this.splitCache.clear();
     this.passMemo = null;
+    this.geometryWork.clear();
   }
 
   /* ---------------- internals ---------------- */
@@ -645,6 +935,27 @@ export class PlanRenderer implements Renderer {
    * their colour sub-rules are expanded. Memoised on project identity, since
    * `paddingPt` and `prepare` both walk it for the same frame and the store
    * hands out a fresh `Project` object per edit.
+   *
+   * ## Rule passes paint in source order where they can
+   *
+   * The obvious expansion — base pass, then one pass per rule — has a defect
+   * that shows up the first time somebody uses the feature: **adding a rule
+   * moves pixels that the rule has nothing to say about.** Splitting a layer
+   * lifts the claimed items out of the stream and repaints them after
+   * everything the rule did *not* claim, so on `skica hatchi` a rule that
+   * merely recolours the pink hatch also promotes all 43,642 of those strokes
+   * from under the green area fills to over them. The inspector's colour
+   * census invites exactly that: click a swatch, get a rule, watch the drawing
+   * rearrange itself before you have changed a single colour.
+   *
+   * So passes that draw straight onto the tile ({@link interleavablePass}) are
+   * put back in the layer's own paint order, cut at the points where the owner
+   * changes. A rule whose style matches what would have painted anyway is then
+   * pixel-identical to no rule at all, and a rule that *does* change something
+   * changes only that. Passes that need a buffer keep the old grouped
+   * behaviour — their effects are defined over the whole pass — and they act as
+   * barriers, so a buffered rule still lands on top of the base pass exactly as
+   * before.
    */
   passesFor(project: Project): LayerPass[] {
     if (this.passMemo && this.passMemo.project === project) return this.passMemo.passes;
@@ -660,19 +971,15 @@ export class PlanRenderer implements Renderer {
       }
       const rulesKey = rulesMatchKey(rules);
       const split = this.splitFor(layerId, items, rules, rulesKey);
-      // An empty pass paints nothing but still costs a buffer allocation, an
-      // effects run and a full-viewport composite every frame — and splitting a
-      // layer by colour routinely leaves one. Drop them.
+
+      // The owners, in the order the grouped expansion would have used: base
+      // first, then the rules. An empty owner is dropped — it paints nothing
+      // but still costs a buffer, an effects run and a full-viewport composite
+      // every frame, and splitting a layer by colour routinely leaves one.
+      const owners: PassOwner[] = [];
       if (split.base.length > 0) {
-        passes.push({
-          layerId,
-          ruleId: null,
-          key: layerId,
-          rulesKey,
-          // The base pass must not re-split: strip the rules it was split by.
-          style: { ...style, rules: [] },
-          items: split.base,
-        });
+        // The base pass must not re-split: strip the rules it was split by.
+        owners.push({ id: null, style: { ...style, rules: [] }, items: split.base });
       }
       for (const rule of rules) {
         const ruleStyle = ruleLayerStyle(style, rule);
@@ -682,14 +989,11 @@ export class PlanRenderer implements Renderer {
         if (!ruleStyle.visible || ruleStyle.opacity <= 0) continue;
         const ruleItems = split.byRule.get(rule.id) ?? [];
         if (ruleItems.length === 0) continue;
-        passes.push({
-          layerId,
-          ruleId: rule.id,
-          key: `${layerId}|#${rule.id}`,
-          rulesKey,
-          style: ruleStyle,
-          items: ruleItems,
-        });
+        owners.push({ id: rule.id, style: ruleStyle, items: ruleItems });
+      }
+
+      for (const pass of expandOwners(layerId, rulesKey, items, split.owners, owners)) {
+        passes.push(pass);
       }
     }
     this.passMemo = { project, passes };
@@ -959,14 +1263,6 @@ export class PlanRenderer implements Renderer {
       profile.layers.push(entry);
       const t0 = now();
 
-      if (!buffered) {
-        setPageTransform(ctx, geom);
-        this.paintLayer(ctx, prep, geom);
-        if (this.profileSync) flushCtx(ctx);
-        entry.paintMs = now() - t0;
-        continue;
-      }
-
       // Everything the finished raster depends on. `style` covers the texture,
       // sprites and symbol plan (all derived from it + scale); `seed` is fixed
       // per layer; the geometry fields pin the view and the tile origin.
@@ -975,6 +1271,72 @@ export class PlanRenderer implements Renderer {
         `${geom.viewportX},${geom.viewportY}|${geom.originX},${geom.originY}|${prepared.preview ? 1 : 0}|` +
         `${prep.texture ? prep.texture.width : 0}|${prep.sprites[0] ? prep.sprites[0].canopy.width : 0}`;
       const caching = useCache && this.layerCache;
+
+      if (!buffered) {
+        // An unbuffered pass may be cached too, but only when every mark it
+        // makes composites `source-over`: `over` is associative, so painting
+        // the pass onto transparency and then compositing that is exactly
+        // painting it onto the tile. Any other blend is defined against
+        // whatever is already underneath, and an empty buffer is not that.
+        //
+        // Worth it only for the passes that are actually expensive, and the
+        // decision has to be the same on every frame — see
+        // {@link DIRECT_CACHE_MIN_WORK}.
+        //
+        // Note what this does *not* consult: `caching`. A promoted pass paints
+        // into a buffer whether or not the result will be kept, so an export
+        // tile and an interactive frame put the same bits on the page. Gate it
+        // on the cache instead and the two paths round differently — the
+        // engine test's per-layer tiling check sees `plastnice1m` shift by a
+        // mean of 0.06/255 across the whole layer, which is invisible and
+        // still a real inconsistency. The cache only decides whether the
+        // buffer is *retained*.
+        const promote = paintsSourceOver(style) && this.directWorkFor(prep) >= DIRECT_CACHE_MIN_WORK;
+        if (!promote) {
+          setPageTransform(ctx, geom);
+          this.paintLayer(ctx, prep, geom);
+          if (this.profileSync) flushCtx(ctx);
+          entry.paintMs = now() - t0;
+          // A style edit can take a pass under the threshold (hide its text,
+          // turn its symbols off); it should not keep a full-viewport buffer.
+          // Only the caching caller may evict — an export tile passes through
+          // here too, and it has no business touching the interactive cache.
+          if (caching) this.dropRaster(prep.key);
+          continue;
+        }
+
+        const hit = caching ? this.rasterCache.get(prep.key) : undefined;
+        const fresh = !hit || hit.key !== cacheKey;
+        let raster: AnyCanvas;
+        if (!fresh) {
+          raster = (hit as { canvas: AnyCanvas }).canvas;
+        } else {
+          raster = this.pool.acquire(geom.width, geom.height);
+          const rctx = get2d(raster);
+          resetCtx(rctx);
+          rctx.lineJoin = 'round';
+          rctx.lineCap = 'round';
+          setPageTransform(rctx, geom);
+          this.paintLayer(rctx, prep, geom);
+          resetCtx(rctx);
+          if (this.profileSync) flushCtx(rctx);
+        }
+        entry.paintMs = now() - t0;
+        const tDraw = now();
+        resetCtx(ctx);
+        ctx.drawImage(raster, 0, 0);
+        if (this.profileSync) flushCtx(ctx);
+        entry.compositeMs = now() - tDraw;
+        if (fresh) {
+          // `storeRaster` keeps the canvas or releases it if the budget is
+          // full; either way the pass keeps buffering next frame, because the
+          // decision does not depend on whether the store succeeded.
+          if (caching) this.storeRaster(prep.key, cacheKey, raster, geom.width * geom.height * 4);
+          else this.pool.release(raster);
+        }
+        continue;
+      }
+
       const cached = caching ? this.rasterCache.get(prep.key) : undefined;
       let composited: AnyCanvas;
       let buffer: AnyCanvas | null = null;
@@ -1033,14 +1395,47 @@ export class PlanRenderer implements Renderer {
     this.lastProfile = profile;
   }
 
+  /**
+   * How much a pass costs to paint directly, in the path-word currency
+   * {@link DIRECT_CACHE_MIN_WORK} is expressed in.
+   *
+   * The geometry half is memoised on `rulesKey`, because that — and only that
+   * — is what changes a pass's item list. Style edits change the *other* two
+   * terms, which are already O(1) reads off the symbol plan and the census.
+   */
+  private directWorkFor(prep: LayerPrep): number {
+    let entry = this.geometryWork.get(prep.key);
+    if (!entry || entry.key !== prep.rulesKey) {
+      let words = 0;
+      let texts = 0;
+      for (const item of prep.items) {
+        if (item.kind === 'text') texts++;
+        else words += item.path.length;
+      }
+      entry = { key: prep.rulesKey, words, texts };
+      this.geometryWork.set(prep.key, entry);
+    }
+    const text = prep.style.text;
+    const drawsText = text.visible && text.opacity > 0;
+    return (
+      entry.words +
+      (drawsText ? entry.texts * TEXT_WORK : 0) +
+      prep.symbols.placements.length * SPRITE_WORK
+    );
+  }
+
+  /** Release one pass's cached raster, if it has one. */
+  private dropRaster(passKey: string): void {
+    const previous = this.rasterCache.get(passKey);
+    if (!previous) return;
+    this.rasterCache.delete(passKey);
+    this.rasterCacheBytes -= previous.bytes;
+    this.pool.release(previous.canvas);
+  }
+
   /** Keep `canvas` as the cached raster for one pass, or release it if it does not fit. */
   private storeRaster(passKey: string, key: string, canvas: AnyCanvas, bytes: number): void {
-    const previous = this.rasterCache.get(passKey);
-    if (previous) {
-      this.rasterCache.delete(passKey);
-      this.rasterCacheBytes -= previous.bytes;
-      this.pool.release(previous.canvas);
-    }
+    this.dropRaster(passKey);
     if (!this.layerCache || this.rasterCacheBytes + bytes > LAYER_CACHE_BYTES) {
       this.pool.release(canvas);
       return;

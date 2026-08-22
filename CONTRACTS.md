@@ -140,17 +140,22 @@ Build a `Map<layerId, PlanItem[]>` once, at renderer construction — do not fil
 
 ## 4. Styling model
 
-`LayerStyle` (see `src/types.ts`) has five blocks plus `visible` / `opacity`:
+`src/types.ts` is normative; this is a reader's summary of it. `LayerStyle` has
+five blocks plus `visible` / `opacity` and two additive top-level fields:
 
 ```ts
 fill:    { mode:'none'|'color'|'texture', color, textureId, scale, rotation, opacity, blend, tint }
-stroke:  { enabled, color, width, dash:number[], opacity, blend, useSourceWidth }
+stroke:  { enabled, color, width, dash:number[], opacity, blend, useSourceWidth, mode? }
 text:    { visible, mode:'source'|'color', color, opacity,
-           fontFamily:'sans'|'serif'|'mono', sizeScale,
+           fontFamily:'sans'|'serif'|'mono', sizeScale, upright,
            halo:{ enabled, color, width, opacity } }
 effects: { feather, innerShadow:ShadowStyle, dropShadow:ShadowStyle, grain, grainScale }
-symbols: { mode:'none'|'trees', spriteSet, scale, scaleJitter, rotationJitter,
-           positionJitter, shadow, seed, minRadius, maxRadius, colorFilter }
+symbols: { mode:'none'|'trees'|'forest', spriteSet, scale, scaleJitter, rotationJitter,
+           positionJitter, shadow, seed, minRadius, maxRadius, colorFilter,
+           minCircularity, density, minArea, floorOpacity }
+
+fillOverride?: 'source' | 'closed' | 'all'
+rules?:        LayerRule[]
 ```
 
 Semantics the engine must honour:
@@ -161,19 +166,62 @@ Semantics the engine must honour:
   by `fill.tint`.
 * `stroke.useSourceWidth` → use `item.lineWidth`; otherwise `stroke.width`.
   `stroke.enabled === false` hides strokes entirely (the "hide" requirement).
+  `stroke.mode` picks the colour source; left unset the engine infers it, so a
+  stroke still at the default `#000000` reproduces the PDF's own colours and
+  anything else overrides. Set it explicitly to force black.
+* `fillOverride` decides which *stroke-only* paths a styled fill may fill:
+  `'source'` (the default) only what the PDF filled plus paths that already
+  enclose an area, `'closed'` also those whose endpoints are within
+  `CLOSE_TOLERANCE_PT` (2 pt), `'all'` every one of them, auto-closing open
+  polylines. This is not a detail — `območje` is a single stroke-only polyline,
+  so the whole ground plane exists only under `'closed'`.
 * `effects.feather` blurs the **layer's alpha**, not its colour — a soft edge on
   the composited layer, in page pt.
 * `text.mode === 'source'` keeps the PDF's own text colour, `'color'` overrides.
   Labels paint as a `source-over` overlay on top of the layer's own geometry
   (never through `fill.blend`), so a multiplying ground texture cannot eat them —
   but they are still inside the layer's buffer, so a *later* layer can cover
-  them. `halo` is a stroke behind the glyphs, in page pt.
-* `symbols.mode === 'trees'` replaces every item where `isCircleLike` and
-  `minRadius <= circle.r <= maxRadius` and (`colorFilter === null` or the item's
-  `fillColor`/`strokeColor` is in `colorFilter`) with a sprite. The replaced item
-  must **not** also be drawn normally.
+  them. `halo` is a stroke behind the glyphs, in page pt. `text.upright` drops
+  the rotation the PDF authored while keeping the run's position and size —
+  `PlanTextInfo.matrix` is still the stored truth, this only changes the paint.
+* `symbols.mode === 'trees'` replaces every item where `minRadius <= circle.r <=
+  maxRadius` and (`colorFilter === null` or the item's `fillColor`/`strokeColor`
+  is in `colorFilter`) with a sprite. The replaced item must **not** also be
+  drawn normally. Core pre-flags circle-likeness at 0.9 (`isCircleLike`);
+  `minCircularity` below that re-runs `detectCircle` at the lower threshold,
+  which is how the sample's 798 hand-drawn crowns are found (§8).
+* `symbols.mode === 'forest'` scatters sprites *inside* closed non-circular fill
+  polygons instead — the only way a merged tree belt becomes canopy. `minRadius`
+  / `maxRadius` are then the canopy size range rather than a filter, `density`
+  is the crown spacing (`meanRadius × 2 ÷ density`, so >1 overlaps them into a
+  closed canopy), `minArea` skips polygons too small to be a stand, and
+  `floorOpacity` washes the replaced polygon in the shadow colour so the gaps
+  between crowns read as shaded ground.
 * All jitter is deterministic: seed the RNG with `symbols.seed` mixed with the
   item's `index`, so pan/zoom/re-export never reshuffles the trees.
+
+### Colour sub-rules
+
+`LayerStyle.rules` is an ordered list of `{ id, name, match, style }`. Each rule
+claims the items its `match` selects — by paint kind, fill/stroke colour (within
+`tolerance`, a fraction of the RGB cube's diagonal, default
+`DEFAULT_RULE_TOLERANCE` = 0.08) and/or a radius window — and paints them with
+`style` deep-merged over the layer's own. First match wins; items no rule claims
+are painted by the base layer style. `style.rules` is ignored: rules do not nest.
+
+This exists because one CAD layer routinely mixes several materials: `skica
+hatchi` alone carries pink hatch strokes, pale-green area fills, the dark-green
+tree belts and the filled tree discs (§8).
+
+**Ordering.** A rule's pass is *not* simply appended after the base pass. The
+renderer puts passes that draw straight onto the tile — no effects, opacity 1,
+no symbols — back into the layer's own paint order, cut into runs at the points
+where the owning rule changes, and merges adjacent runs that paint identically.
+Passes that need a buffer keep the appended position (their effects are defined
+over the whole pass) and act as barriers to the reordering. The guarantee that
+follows is the one that matters: **adding a rule that does not change how its
+items paint does not change a pixel**, and a rule that recolours changes only
+what it claimed. See `passesFor` in `src/engine/renderer.ts`.
 
 `Project` = `{ version: 1, name, styles: Record<layerId, LayerStyle>, background,
 order: layerId[], post, layerNames? }`.
@@ -305,13 +353,32 @@ the ground texture to emulate.
 | element | target |
 | --- | --- |
 | background | white paper; soft drop shadow under the site boundary |
-| ground (`sage`) | light sage/olive mottle, base `#9aa882`, cloudy patches `#b8c4a0` / `#7f8c66`, fine grain, subtle scratches |
+| ground (`sage`) | light sage/olive mottle, cloudy patches at two scales, fine grain, subtle scratches — **measured**: mean luminance 150–160 in open meadow with a standard deviation near 20 |
 | trees | photographic top-down canopies, `#4f6a3a`–`#7a9a55`, highlight NW, soft offset shadow SE, varied sizes, clusters overlap naturally |
 | water | slate blue-grey `#7f95a6` → `#5e7385`, darker at the edges, soft inner shadow |
 | contours | thin warm-grey/white lines at 35–45% opacity, over the ground texture |
 | buildings | white/pale, crisp outline, small drop shadow |
 | paths/roads | light sandy `#d9cfae` strokes |
 | fields/hatches | tan/sand `#d6c79a` fill at ~70% |
+
+STYLE-NOTE's three sage colours (`#7f8c66` / `#9aa882` / `#b8c4a0`) name the
+*hue*, not the *range*: end to end they span only 56 luminance units, and a
+tile ramped across them comes out at a standard deviation of 5 — a flat wash
+that no amount of extra noise structure can rescue, because the ramp has no
+room for it. The recipe in `src/assets/textures.ts` keeps the hue and widens
+the ramp to ~99 units, which is what lands the finished open meadow on the
+measured figures above. Check it the way it was checked: crop a tree-free
+patch of `out/demo-moody.png` and take the mean and standard deviation of
+luminance.
+
+One trap worth writing down. A texture *tile repeats*, and the lowest frequency
+in it is the one that repeats legibly — the eye locks onto a big shape
+recurring on a lattice long before it notices a small one. The first attempt at
+a mottled ground put the amplitude on the period-3 cloud and produced a visible
+chequerboard across the site. Broad weather has to come from a bigger tile
+(`fill.scale`, which the Moody preset sets to 1.2 for `območje` — a 614 pt tile,
+four repeats across the site rather than fourteen), not from a bigger amplitude
+at the tile's own lowest frequency.
 
 The preset targeting this **must still be named `moody`** in code (the screenshot
 harness and existing wiring reference that id) even though its look is the light
@@ -418,6 +485,37 @@ Circle-like path census (page pt radii):
 
 Set `symbols.minRadius` / `maxRadius` (and `colorFilter`) to keep the contour
 rings out.
+
+### Three more facts the census above does not show
+
+These are not in the table because none of them is a *count of items* — each is
+a property the extractor's own flags miss — and each one decides a preset.
+
+* **798 of the trees are not circles.** `vegetacija` holds 292 outlines core
+  flags as circle-like (circularity ≥ 0.9) and another **798** hand-drawn
+  crowns at circularity **0.64 – 0.80**, bbox 18.5 – 41.9 pt. They are two
+  thirds of the plan's individual trees and they are invisible to
+  `symbols.mode: 'trees'` unless `minCircularity` is lowered — the Moody preset
+  uses 0.58.
+* **The perimeter tree belts are 17 merged polygons, not overlapping circles.**
+  On `skica hatchi`, the `#436426` fills split into 78 circle-like discs
+  (25.3 pt, the repeated block above) and **17 non-circular fills of
+  9,500 – 97,749 pt²**. Every one of the 17 clears a 4,000 pt² `minArea`. No
+  `'trees'` rule will ever touch them; only `symbols.mode: 'forest'` turns them
+  into canopy.
+* **The pond is on `skica`, not on `vodotoki`.** The sample's only real water
+  body is a single `fillstroke` item in `#2776bb`, 127 × 173 pt at
+  (1981, 853) — on the base sketch layer. `vodotoki` holds the stream
+  *centrelines*, in pure blue `#0001ff`, and contains no `#2776bb` at all. A
+  preset that only styles `vodotoki` renders the pond as a faint tan blob under
+  `skica`'s own fill.
+
+`Ceste_obm_Buffer` is worth one more line: all 13 items are stroke-only
+polylines with half-bbox 1, 2, 2, 2, 2, 4, 4, 6, 23, 371, 733, 1,025 and
+1,236 pt, and **none of them closes** — the three long ones leave a 1,690 pt
+gap. `fillOverride: 'all'` is what turns the short buffers into filled gravel
+corridors; the long ones have to stay strokes, or auto-closing spans the gap
+with a 2,472 × 1,415 pt wedge hanging off the south-west corner.
 
 ---
 

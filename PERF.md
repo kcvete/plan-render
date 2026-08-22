@@ -195,3 +195,106 @@ serve *unbuffered* passes too. It would take `12R` (312 contour polylines,
 5–8 ms) and `15R` (the 1,090 sprites) off the per-frame path, but only for
 passes whose items all paint `source-over` — buffering changes the result for
 anything else.
+
+## Pulling the warm frame back under 20 ms (2026-08-22)
+
+That next lever, taken — plus the zoom settle. Same script, same machine
+(`npx tsx scripts/perf.ts --gpu`, 1680×1050 @dpr 1, Moody). Three runs each
+side, because a single warm-frame median moves by 20% between runs on a
+laptop GPU; the ranges are what to read.
+
+| metric (GPU @1×) | before (`5581c60`) | after |
+| --- | --- | --- |
+| full frame, same view, caches warm | 31 / 32 / 40 ms | **16 / 17 / 21 ms** |
+| full frame, cold (caches cleared) | 103 / 119 / 144 ms | 114 / 118 / 132 ms |
+| slider drag: frames / worst stall | 12 / 34–45 ms | 12 / **21–23 ms** |
+| pan (20 moves): wall / worst stall | 788–974 ms / 70–82 ms | 774–820 ms / 68–85 ms |
+| zoom (10 ticks): wall / crisp after | 557–624 / 195–241 ms | 567–575 / 192–204 ms |
+| zoom: quiet settle after the crisp frame | 25 / **548 / 667 ms** | **23 / 24 / 28 ms** |
+
+Per-stage breakdown of the warm frame, with the profiling flush on (which
+serialises the GPU, so these sum to more than the frame):
+
+| pass | before | after |
+| --- | --- | --- |
+| `12R` plastnice1m — 312 contour polylines | 8 ms paint | 0 paint + 1 composite |
+| `11R#sh-hatch` — 43,642 strokes | 5 ms paint | 0 paint + 1 composite |
+| `5R` skica — 1,248 items + 144 labels | 4 ms paint | 0 paint + 2 composite |
+| `15R` vegetacija — 1,090 sprites | **24 ms paint** | 0 paint + 1 composite |
+| whole tile, flushed | 106 ms | 32 ms |
+
+### What changed
+
+**The raster cache now serves unbuffered passes.** `renderTileInto` used to
+paint a pass with no effects straight onto the tile, on the reasoning that
+this is the cheapest thing available. It stopped being true when `vegetacija`
+started planting 1,090 sprites: 24 ms of `drawImage` per frame, against ~1 ms
+for the single full-viewport `drawImage` a cached raster costs. Four passes are
+now promoted; the rest still paint direct, because a composite is not free and
+most passes here are under a millisecond.
+
+Two constraints shaped it:
+
+* **Only `source-over`.** `over` is associative, so painting a pass onto
+  transparency and compositing the result is exactly painting it onto the tile.
+  Any other blend is defined against what is already underneath, and an empty
+  buffer is not that. `paintsSourceOver` checks the two blend fields, which is
+  sufficient — text, sprites and the forest floor all paint `source-over`
+  unconditionally.
+* **The decision is an estimate, not a measurement.** Timing each pass and
+  promoting the expensive ones breaks `render(p) === render(p)`: 8-bit
+  compositing rounds, so the first frame after a promotion differs from the one
+  before it by a least significant bit here and there, and the engine test
+  hashes two consecutive renders precisely to catch that. So promotion is a
+  pure function of the pass — path words, plus sprites and text runs converted
+  to the same currency — decided before the first frame and never revisited.
+  Export tiles buffer promoted passes too, and simply discard the buffer; that
+  is what keeps a tiled render and a single-shot one agreeing (the per-layer
+  tiling check's mean delta actually *improved*, 0.086 → 0.006).
+
+**The zoom settle is back to ~25 ms.** The cause was the one the previous
+section named, with a detail it got wrong. A new zoom bucket queued sprite
+synthesis for two consumers — `vegetacija` at an effective canopy radius of
+39 pt, the `sh-forest` scatter at 29 pt. Those are only 1.38× apart, not the
+octave the earlier note implied, but that is enough to straddle a rung of the
+power-of-two ladder at four of nine sampled zoom levels; and their
+`symbols.seed`s differed, so they were **two cache entries at every zoom level
+regardless of size**. That is the part that actually cost the second.
+
+Rather than batch the two jobs, they are now *one* job. `spriteSizeFor`
+quantises the canopy radius onto a 4× ladder before it reaches the bitmap
+size, which puts both in the same band at every zoom; and the Moody preset
+gives `sh-forest` the same `symbols.seed` as `vegetacija`. A sprite set is
+cached by `(set, seed, size, count)`, so both changes are needed and together
+they collapse the pair into a single entry — which also settles "make sure
+they don't evict each other", since there is only one of them. Verified across
+the whole scale range:
+
+```
+pxPerPt   vegetacija                  sh-forest                   same?
+0.3       broadleaf|20240521|32|14    broadleaf|90731|32|14       NO     ← before
+1.0       broadleaf|20240521|128|14   broadleaf|90731|64|14       NO
+2.78      broadleaf|20240521|256|14   broadleaf|90731|256|14      NO
+0.3       broadleaf|20240521|32|14    broadleaf|20240521|32|14    yes    ← after
+1.0       broadleaf|20240521|128|14   broadleaf|20240521|128|14   yes
+2.78      broadleaf|20240521|512|14   broadleaf|20240521|512|14   yes
+```
+
+The cost is a sprite set up to twice the resolution a small-canopy preset
+strictly needs — memory, not quality, and the 512² cap still bounds it.
+
+### What did not improve, and why
+
+* **The cold frame is unchanged** (103–144 → 114–132 ms). It is the same work
+  plus four buffer allocations and four composites; the promotion only pays
+  from the second frame on. That is the intended trade.
+* **Pan is unchanged.** It was already running at input rate — a pan repaints
+  by transforming the last back buffer, so it never reaches `renderTileInto`.
+* **The post grade is now the largest single stage** (11–12 ms of the flushed
+  frame). It is `getImageData` + a per-pixel integer loop + `putImageData`, and
+  the integer maths is the determinism guarantee. Moving it to the GPU would
+  mean giving that up, or reproducing it exactly in a shader.
+* **DXF layer rasters got slower on purpose** (~18 s → ~28 s for `skica hatchi`
+  at 150 dpi). See `MAX_IMAGE_PX` in `src/export/dxfExport.ts`: the raster is
+  now recovered a band at a time, which trades that time for a peak that is
+  actually the ~320 MB the cap claims rather than ~670 MB.

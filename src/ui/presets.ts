@@ -93,12 +93,23 @@ export const moody: Preset = {
         textureId: 'sage',
         color: '#8f9f70',
         tint: 0.42,
-        scale: 0.35,
+        // 614 pt per tile edge, not 179. The `sage` recipe carries real
+        // low-frequency structure now, and a tile that repeats fourteen times
+        // across the site turns that structure into a chequerboard — the big
+        // shape is exactly the one the eye catches recurring on a lattice.
+        // Four repeats reads as weather. (`textureSizeFor` answers 1024² here
+        // at export dpi, so the tile is *more* finely sampled per page point
+        // than the old 256² one, not less.)
+        scale: 1.2,
         rotation: 0,
         opacity: 1,
       },
       effects: {
-        grain: 0.22,
+        // The `sage` recipe carries its own mottle now (two cloud scales, tone
+        // sd ~0.21 against ~0.08 before), so the layer grain no longer has to
+        // stand in for structure — at 0.22 over the new tile it read as film
+        // grain sitting on top of the ground rather than as the ground.
+        grain: 0.19,
         grainScale: 1.6,
         dropShadow: {
           enabled: true,
@@ -136,7 +147,13 @@ export const moody: Preset = {
         tint: 0.4,
         scale: 0.3,
         rotation: 24,
-        opacity: 0.25,
+        // A pale wash (mean luminance 196) laid over the whole site. Every
+        // point it adds is a point of the ground's own mottle it takes away:
+        // at 0.25 it flattened the sage tile's standard deviation by a
+        // quarter and pushed the open meadow up to 168. 0.15 keeps the
+        // second-material reading — the hatch areas are still a shade
+        // different from the boundary fill — at a third of the cost.
+        opacity: 0.15,
         blend: 'normal',
       },
       effects: { feather: 0, grain: 0 },
@@ -199,7 +216,15 @@ export const moody: Preset = {
               scaleJitter: 0.3,
               rotationJitter: 1,
               positionJitter: 0.07,
-              seed: 90731,
+              // Deliberately the same seed as `vegetacija` below. A sprite set
+              // is cached by `(set, seed, size, count)`, and `spriteSizeFor`
+              // now bands the two consumers' canopy radii together — so
+              // matching the seed collapses what used to be two synthesis jobs
+              // per zoom bucket into one. It costs nothing visually: the
+              // per-crown variant and jitter come from `rngFor(seed, index)`,
+              // and a scattered crown's index is a `(polygon, sample)` hash
+              // that no individual tree shares.
+              seed: 20240521,
               // In `forest` mode these two are the canopy size range, not a filter.
               minRadius: 9,
               maxRadius: 22,
@@ -284,7 +309,9 @@ export const moody: Preset = {
         opacity: 0.2,
         useSourceWidth: false,
       },
-      fill: { mode: 'color', color: '#d6c79a', opacity: 0.16 },
+      // Flat sand at 16% was the third pale wash over the ground; two are
+      // enough. See the `skica hatchi` fill note.
+      fill: { mode: 'color', color: '#d6c79a', opacity: 0.12 },
       rules: [
         {
           id: 'sk-water',

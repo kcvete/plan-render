@@ -940,6 +940,16 @@ function isPlainAscii(s: string): boolean {
  * What WinAnsi cannot hold at all (the prime `′`, CJK, …) is dropped rather than
  * letting the font embedder throw halfway through an export.
  *
+ * The alternative to rule 1 is embedding a Unicode-capable face through
+ * `pdf-lib`'s fontkit registration, which would set `ploščad` rather than
+ * transliterate it. It is not done here, and the reason is the artifact rather
+ * than the code: the exporter has no network, so a face would have to be
+ * committed to the repo and inlined into the bundle — a few hundred KB of TTF
+ * plus `@pdf-lib/fontkit` — to serve the handful of accented letters a CAD
+ * label carries. Rule 2 is what actually made the labels wrong; rule 1 makes
+ * them differently spelled. If the Slovenian spelling has to be exact, that is
+ * the change to make, and this function is the only thing standing in its way.
+ *
  * The result is still a Unicode string — `pdf-lib` measures it, and
  * {@link winAnsiHex} turns it into the bytes the content stream carries.
  */

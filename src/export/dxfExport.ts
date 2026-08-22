@@ -192,17 +192,72 @@ const DEFAULT_IMAGE_DPI = 150;
 /**
  * Cap on a single layer raster.
  *
- * The alpha-recovery pass below is the memory peak, and it is not two buffers
- * but three that are live at once: the white pass's `ImageData` copy, the black
- * canvas and *its* copy (the white canvas itself is released the moment its
- * pixels are read). At 4 bytes a pixel that is 12 bytes per output pixel, so
- * 24 Mpx ≈ 288 MB — the budget the old 40 Mpx figure was aiming at, but
- * measured against the right number of buffers. It is also the layered-PDF
- * exporter's own cap (`DEFAULT_MAX_RASTER_PIXELS`), which keeps the two
- * exports' rasters the same size. Past the cap the dpi is lowered rather than
- * the export failing.
+ * ## What the alpha-recovery pass really costs
+ *
+ * Counting only the buffers this file allocates gets the answer wrong by more
+ * than a factor of two. Those are three — the white pass's `ImageData` copy,
+ * the black canvas and *its* copy (the white canvas is released the moment its
+ * pixels are read) — so 12 bytes per pixel. But each `renderTileInto` call
+ * hands the layer to the engine, and a buffered pass rents full-size canvases
+ * from the renderer's `CanvasPool` while it works:
+ *
+ * | | full-size buffers |
+ * | --- | --- |
+ * | the pass's own layer buffer | 1 |
+ * | `withDropShadow`: offset + blurred + result | 3 |
+ * | `applyInnerShadow`: mask + inverted + blurred | 3 |
+ * | `applyGrain` / feather: mask (+ blurred) | 1–2 |
+ *
+ * Four are live at once for a pass with a drop shadow — which `območje`, the
+ * biggest raster on the sheet, has — and `CanvasPool.release` *keeps* them at
+ * full size afterwards so the next layer can reuse them. That is another 16
+ * bytes per pixel, for a real peak near 28, plus whatever the WebGL blur holds
+ * on the GPU. At the old 24 Mpx cap that is ~670 MB, not the ~290 MB the cap
+ * was chosen for — and ~380 MB of it stayed resident in the shared renderer's
+ * pool after the export finished.
+ *
+ * ## So the raster is banded
+ *
+ * {@link renderLayerImageWithEngine} now recovers alpha a horizontal band at a
+ * time ({@link BAND_BUDGET_PX}), which puts the 28-bytes-per-pixel term on the
+ * band rather than on the whole layer — and, since the pool never sees a
+ * full-size canvas, keeps it from retaining one either. What is left at full
+ * size is the output buffer being assembled (4 B/px) and, at the very end, the
+ * canvas it is put into (another 4). 40 Mpx therefore costs ~320 MB at the
+ * peak — so the cap goes back up to the figure the exporter originally wanted,
+ * this time with the arithmetic behind it.
+ *
+ * The band's `padPt` margin is rendered and thrown away, so this trades time
+ * for memory: on the sample, `skica hatchi` at 150 dpi takes ~28 s banded
+ * against ~18 s in one piece. Verified equivalent — a 64×64 mean-RGBA grid
+ * over the two rasters differs by 0.008/255 on average with no row standing
+ * out, which is 8-bit rounding at the compositing boundary rather than a seam.
+ *
+ * The layered-PDF exporter's own cap (`DEFAULT_MAX_RASTER_PIXELS`) is
+ * deliberately left where it is: it rasterises through a different path that
+ * has not been banded, so it keeps the conservative number.
+ *
+ * Past the cap the dpi is lowered rather than the export failing.
  */
-const MAX_IMAGE_PX = 24_000_000;
+const MAX_IMAGE_PX = 40_000_000;
+/**
+ * Pixels per alpha-recovery band.
+ *
+ * The band carries the full ~28 bytes per pixel of {@link MAX_IMAGE_PX}'s
+ * arithmetic, so 4 Mpx is ~112 MB of working set — which, next to the 160 MB
+ * output buffer a 40 Mpx layer needs, is what puts the peak at ~320 MB.
+ */
+const BAND_BUDGET_PX = 4_000_000;
+/**
+ * Minimum band height, as a multiple of the effect margin.
+ *
+ * Every band is rendered with `padPt` extra rows above and below and then
+ * cropped, so a band only `2 × pad` tall would render every row twice. Four
+ * caps the redundant work at 50%. `območje`'s drop shadow (blur 17, offset 9)
+ * reaches 60 pt — 125 px at 150 dpi — so its bands are at least 500 rows even
+ * where {@link BAND_BUDGET_PX} would ask for fewer.
+ */
+const MIN_BAND_PAD_MULTIPLE = 4;
 
 /** Canonical linetype dash patterns, in *paper* mm. */
 const STANDARD_PATTERNS: Record<string, number[]> = {
@@ -1192,42 +1247,90 @@ export const renderLayerImageWithEngine: LayerImageRenderer = async ({
       height,
     };
 
-    const white = engine.createCanvas(width, height);
-    renderer.renderTileInto(white, flatProject(project, '#ffffff'), sub, geom, signal);
-    const wdata = context2d(white).getImageData(0, 0, width, height);
-    // Only the white pass's *pixels* are needed from here on. Releasing its
-    // backing store before the black canvas is allocated keeps the peak at
-    // three full-size RGBA buffers instead of four.
-    white.width = 0;
-    white.height = 0;
+    const white = flatProject(project, '#ffffff');
+    const black = flatProject(project, '#000000');
+    // Effects reach outside the band they belong to, so each band is rendered
+    // with the same margin `renderTiled` uses and the margin is then dropped.
+    const padPx = Math.ceil(sub.padPt * scale);
+    const rows = Math.max(
+      1,
+      Math.min(height, Math.max(Math.floor(BAND_BUDGET_PX / width), padPx * MIN_BAND_PAD_MULTIPLE)),
+    );
+    const out = new Uint8ClampedArray(width * height * 4);
 
-    const black = engine.createCanvas(width, height);
-    renderer.renderTileInto(black, flatProject(project, '#000000'), sub, geom, signal);
-    const bctx = context2d(black);
-    const bdata = bctx.getImageData(0, 0, width, height);
+    for (let y0 = 0; y0 < height; y0 += rows) {
+      throwIfAborted(signal);
+      const y1 = Math.min(height, y0 + rows);
+      const top = Math.max(0, y0 - padPx);
+      const bottom = Math.min(height, y1 + padPx);
+      const bandHeight = bottom - top;
+      const bandGeom = { ...geom, originY: top, height: bandHeight };
 
-    const w = wdata.data;
-    const b = bdata.data;
-    for (let i = 0; i < w.length; i += 4) {
-      const d = (w[i] - b[i] + (w[i + 1] - b[i + 1]) + (w[i + 2] - b[i + 2])) / 3;
-      const a = 255 - d;
-      if (a <= 0.5) {
-        b[i] = b[i + 1] = b[i + 2] = b[i + 3] = 0;
-        continue;
-      }
-      const k = 255 / a;
-      b[i] = Math.min(255, Math.round(b[i] * k));
-      b[i + 1] = Math.min(255, Math.round(b[i + 1] * k));
-      b[i + 2] = Math.min(255, Math.round(b[i + 2] * k));
-      b[i + 3] = Math.min(255, Math.round(a));
+      const wc = engine.createCanvas(width, bandHeight);
+      renderer.renderTileInto(wc, white, sub, bandGeom, signal);
+      const wdata = context2d(wc).getImageData(0, 0, width, bandHeight);
+      // Only the white pass's *pixels* are needed from here on; releasing its
+      // backing store before the black canvas exists keeps the band's peak at
+      // three buffers rather than four.
+      wc.width = 0;
+      wc.height = 0;
+
+      const bc = engine.createCanvas(width, bandHeight);
+      renderer.renderTileInto(bc, black, sub, bandGeom, signal);
+      const bdata = context2d(bc).getImageData(0, 0, width, bandHeight);
+      bc.width = 0;
+      bc.height = 0;
+
+      recoverAlpha(wdata.data, bdata.data, out, width, y0 - top, y0, y1 - y0);
     }
-    bctx.putImageData(bdata, 0, 0);
-    const blob = await engine.canvasToBlob(black);
+
+    // One full-size canvas, once, at the end — the bands are all released by
+    // now, so this is the only point at which two page-sized buffers coexist.
+    const canvas = engine.createCanvas(width, height);
+    context2d(canvas).putImageData(new ImageData(out, width, height), 0, 0);
+    const blob = await engine.canvasToBlob(canvas);
     return { blob, width, height, rect };
   } finally {
     renderer.endJob();
   }
 };
+
+/**
+ * Recover straight (un-premultiplied) RGBA from the white and black passes.
+ *
+ * `C = F + (1-a)·B`, so the difference between the two backgrounds is
+ * `(1-a)·255` on every channel and the black pass is already the premultiplied
+ * colour. Reads `count` rows starting at `srcRow` of the band and writes them
+ * to `dstRow` of `out`.
+ */
+function recoverAlpha(
+  w: Uint8ClampedArray,
+  b: Uint8ClampedArray,
+  out: Uint8ClampedArray,
+  width: number,
+  srcRow: number,
+  dstRow: number,
+  count: number,
+): void {
+  const stride = width * 4;
+  for (let y = 0; y < count; y++) {
+    let i = (srcRow + y) * stride;
+    let o = (dstRow + y) * stride;
+    for (let x = 0; x < width; x++, i += 4, o += 4) {
+      const d = (w[i]! - b[i]! + (w[i + 1]! - b[i + 1]!) + (w[i + 2]! - b[i + 2]!)) / 3;
+      const a = 255 - d;
+      if (a <= 0.5) {
+        out[o] = out[o + 1] = out[o + 2] = out[o + 3] = 0;
+        continue;
+      }
+      const k = 255 / a;
+      out[o] = Math.min(255, Math.round(b[i]! * k));
+      out[o + 1] = Math.min(255, Math.round(b[i + 1]! * k));
+      out[o + 2] = Math.min(255, Math.round(b[i + 2]! * k));
+      out[o + 3] = Math.min(255, Math.round(a));
+    }
+  }
+}
 
 /**
  * Page-pt rect a layer's ink can reach: the union of its item bboxes, padded for
