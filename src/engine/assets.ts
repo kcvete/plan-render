@@ -21,7 +21,8 @@
  */
 
 import { LruCache } from '../core/lru';
-import type { AssetProvider, SpriteRequest, TextureRequest, TreeSprite } from '../types';
+import type { AssetProvider, FillStyle, SpriteRequest, TextureRequest, TreeSprite } from '../types';
+import { createCanvas, get2d, resetCtx } from './canvas';
 import { generateTextureFallback, generateTreeSpritesFallback } from './fallbackAssets';
 
 const fallbackProvider: AssetProvider = {
@@ -71,6 +72,34 @@ export function usingFallbackAssets(): boolean {
 export function clearAssetCache(): void {
   textureCache.clear();
   spriteCache.clear();
+}
+
+/**
+ * Imported art (`custom:<hash>`) is the one asset whose pixels can change
+ * without the request changing: importing, re-tiling or deleting a file leaves
+ * the id — and therefore the cache key — exactly as it was. `src/assets`
+ * broadcasts a plain DOM event when its store changes, because the engine may
+ * not import that module (`CONTRACTS.md` §1) and this is the one channel that
+ * needs no dependency in either direction. Built-in keys are left alone: they
+ * are deterministic in `(kind, seed, size, colour)`.
+ *
+ * Without this, a texture that fell back to `sage` while its hash was unknown
+ * would stay `sage` for the rest of the session once the file finally arrived.
+ */
+const ASSETS_CHANGED_EVENT = 'plan-render:imported-assets-changed';
+const CUSTOM_PREFIX = 'custom:';
+
+function dropImportedEntries(): void {
+  for (const [key] of [...textureCache.entries()]) {
+    if (key.startsWith(CUSTOM_PREFIX)) textureCache.delete(key);
+  }
+  for (const [key] of [...spriteCache.entries()]) {
+    if (key.startsWith(CUSTOM_PREFIX)) spriteCache.delete(key);
+  }
+}
+
+if (typeof globalThis.addEventListener === 'function') {
+  globalThis.addEventListener(ASSETS_CHANGED_EVENT, dropImportedEntries);
 }
 
 export function getTexture(req: TextureRequest): Promise<ImageBitmap> {
@@ -172,4 +201,172 @@ export function textureSizeFor(pxPerPt: number, tileScale: number): number {
   const wanted = TEXTURE_TILE_PT * Math.max(0.05, tileScale) * pxPerPt;
   const pow2 = 1 << Math.round(Math.log2(Math.max(1, wanted)));
   return Math.max(64, Math.min(2048, pow2));
+}
+
+/* ------------------------------------------------------------------ */
+/* Tinting                                                             */
+/* ------------------------------------------------------------------ */
+
+/** {@link FillStyle.tintMode} with the default applied. */
+export type TintMode = NonNullable<FillStyle['tintMode']>;
+
+/**
+ * Unset reads as `'palette'`.
+ *
+ * The old behaviour (`'hue'`) is a Canvas `'color'` composite, which by
+ * definition *preserves the destination's luminance*. Tinting a texture towards
+ * white therefore could not lighten it — white has no hue and no saturation, so
+ * all a full-strength white tint could do was drain the colour out and leave the
+ * original brightness. Presets that wanted a pale ground had to fight it with
+ * layer opacity. `'palette'` is the mode that does what the slider says.
+ */
+export function resolveTintMode(fill: Pick<FillStyle, 'tintMode'>): TintMode {
+  return fill.tintMode ?? 'palette';
+}
+
+type Rgb = [number, number, number];
+
+function rgbToHsl(r: number, g: number, b: number): Rgb {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return [0, 0, l];
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h: number;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+  else if (max === g) h = ((b - r) / d + 2) / 6;
+  else h = ((r - g) / d + 4) / 6;
+  return [h, s, l];
+}
+
+function hue2rgb(p: number, q: number, tIn: number): number {
+  let t = tIn;
+  if (t < 0) t += 1;
+  if (t > 1) t -= 1;
+  if (t < 1 / 6) return p + (q - p) * 6 * t;
+  if (t < 1 / 2) return q;
+  if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+  return p;
+}
+
+function hslToRgb(h: number, s: number, l: number): Rgb {
+  if (s === 0) return [l, l, l];
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3)];
+}
+
+function clamp01(x: number): number {
+  return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+function parseHex(hex: string): Rgb {
+  const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return [0.5, 0.5, 0.5];
+  let h = m[1] as string;
+  if (h.length === 3) h = h[0]! + h[0]! + h[1]! + h[1]! + h[2]! + h[2]!;
+  const n = parseInt(h, 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+/**
+ * The palette re-tint from `src/assets/raster.ts#retint`, per texel.
+ *
+ * Keeps each texel's hue/saturation/lightness **offset** from the tile's own
+ * base colour and re-expresses it around `to`. Because the offset is preserved
+ * in lightness too, a tile tinted towards `#ffffff` becomes a pale version of
+ * itself with its contrast intact — which is what `fill.tint` always claimed to
+ * do. Duplicated rather than imported because `src/engine` must not depend on
+ * `src/assets` (see the module header); the constants are kept in step by hand.
+ */
+function retint(c: Rgb, from: Rgb, to: Rgb): Rgb {
+  const a = rgbToHsl(c[0], c[1], c[2]);
+  const f = rgbToHsl(from[0], from[1], from[2]);
+  const t = rgbToHsl(to[0], to[1], to[2]);
+  const h = t[0] + (a[0] - f[0]) * 0.35; // keep most of the target hue
+  const s = clamp01(t[1] + (a[1] - f[1]));
+  const l = clamp01(t[2] + (a[2] - f[2]));
+  return hslToRgb((h % 1) + (h < 0 ? 1 : 0), s, l);
+}
+
+/**
+ * A tile's own base colour: the mean of a subsampled grid.
+ *
+ * Taking it from the pixels rather than from the recipe's declared `base` means
+ * imported bitmaps — which have no recipe — re-tint on exactly the same path as
+ * the procedural ones.
+ */
+function meanColor(data: Uint8ClampedArray, width: number, height: number): Rgb {
+  const stepX = Math.max(1, Math.floor(width / 64));
+  const stepY = Math.max(1, Math.floor(height / 64));
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let n = 0;
+  for (let y = 0; y < height; y += stepY) {
+    for (let x = 0; x < width; x += stepX) {
+      const i = (y * width + x) * 4;
+      r += data[i] as number;
+      g += data[i + 1] as number;
+      b += data[i + 2] as number;
+      n++;
+    }
+  }
+  const inv = 1 / (Math.max(1, n) * 255);
+  return [r * inv, g * inv, b * inv];
+}
+
+/**
+ * Apply `fill.color` to a texture tile at `amount` strength.
+ *
+ * Both modes are non-destructive to `base` — a new bitmap comes back, and the
+ * caller owns it.
+ *
+ * Cost: `'hue'` is one GPU composite; `'palette'` is an HSL round trip per
+ * texel, ~140 ms for a 2048² tile. That is why the caller caches by
+ * `(identity, size, colour, amount, mode)` — it is paid once per distinct tint,
+ * not once per frame, and a preview tile is a quarter of that.
+ */
+export async function tintTexture(
+  base: ImageBitmap,
+  color: string,
+  amount: number,
+  mode: TintMode,
+): Promise<ImageBitmap> {
+  const canvas = createCanvas(base.width, base.height);
+  const ctx = get2d(canvas, { willReadFrequently: mode === 'palette' });
+  ctx.drawImage(base, 0, 0);
+
+  if (mode === 'hue') {
+    // Hue/saturation replace: preserves the tile's luminance by construction.
+    ctx.globalCompositeOperation = 'color';
+    ctx.globalAlpha = Math.min(1, amount);
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, base.width, base.height);
+    resetCtx(ctx);
+    return await createImageBitmap(canvas);
+  }
+
+  const img = ctx.getImageData(0, 0, base.width, base.height);
+  const data = img.data;
+  const from = meanColor(data, base.width, base.height);
+  const to = parseHex(color);
+  const k = Math.max(0, Math.min(1, amount));
+  const texel: Rgb = [0, 0, 0];
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = (data[i] as number) / 255;
+    const g = (data[i + 1] as number) / 255;
+    const b = (data[i + 2] as number) / 255;
+    texel[0] = r;
+    texel[1] = g;
+    texel[2] = b;
+    const [tr, tg, tb] = retint(texel, from, to);
+    data[i] = (r + (tr - r) * k) * 255;
+    data[i + 1] = (g + (tg - g) * k) * 255;
+    data[i + 2] = (b + (tb - b) * k) * 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return await createImageBitmap(canvas);
 }

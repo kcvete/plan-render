@@ -15,6 +15,24 @@ import { generateTreeSpriteData } from './assets/sprites';
 import { generateTextureData } from './assets/textures';
 import type { SpriteRequest, TextureRequest } from './types';
 
+/**
+ * Imported (`custom:<hash>`) art never crosses into the worker.
+ *
+ * The worker exists to keep *synthesis* off the main thread — a 2048² procedural
+ * tile is ~150 ms of typed-array maths. An imported texture has no synthesis
+ * step: it is a `drawImage` of an already-decoded bitmap into a new size.
+ * Serving it here would mean opening a second IndexedDB connection to the
+ * asset store from a second thread (two writers, one cache to invalidate) to
+ * save work that costs less than the `postMessage` round trip. So the worker
+ * declines these ids and `main.ts`'s provider falls back to the main-thread
+ * generators, which resolve them through `src/assets/imported.ts`.
+ *
+ * The prefix test is inlined rather than imported from `imported.ts` so that
+ * the IndexedDB store is not pulled into the worker bundle at all.
+ */
+const CUSTOM_PREFIX = 'custom:';
+const CUSTOM_DECLINED = 'custom asset: resolve on the main thread';
+
 export type AssetWorkerRequest =
   | { id: number; kind: 'texture'; req: TextureRequest }
   | { id: number; kind: 'sprites'; req: SpriteRequest };
@@ -37,6 +55,11 @@ const scope = self as unknown as {
 
 scope.onmessage = async (ev: MessageEvent<AssetWorkerRequest>) => {
   const msg = ev.data;
+  const id = msg.kind === 'texture' ? msg.req.kind : msg.req.set;
+  if (id.startsWith(CUSTOM_PREFIX)) {
+    scope.postMessage({ id: msg.id, error: CUSTOM_DECLINED });
+    return;
+  }
   try {
     if (msg.kind === 'texture') {
       const bitmap = await bitmapOf(generateTextureData(msg.req));

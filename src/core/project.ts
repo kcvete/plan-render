@@ -7,6 +7,8 @@
  */
 
 import {
+  BUILTIN_SPRITE_SET_IDS,
+  BUILTIN_TEXTURE_IDS,
   CLOSE_TOLERANCE_PT,
   DEFAULT_RULE_TOLERANCE,
   type BackgroundStyle,
@@ -20,12 +22,15 @@ import {
   type PlanItem,
   type PostStyle,
   type Project,
+  type ProjectAssets,
   type RuleMatch,
   type ShadowStyle,
   type StrokeStyle,
+  type SpriteSetId,
   type SymbolStyle,
   type TextHaloStyle,
   type TextStyle,
+  type TextureId,
 } from '../types';
 
 export type { DeepPartial };
@@ -44,6 +49,7 @@ export function defaultFill(): FillStyle {
     opacity: 1,
     blend: 'normal',
     tint: 0,
+    tintMode: 'palette',
   };
 }
 
@@ -578,6 +584,116 @@ export function applyPreset(doc: PlanDocument, preset: Preset): Project {
 /* Import / export                                                     */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Asset id validation                                                 */
+/* ------------------------------------------------------------------ */
+
+/** `custom:<hash>` — an imported texture / sprite set (`src/assets/imported.ts`). */
+const CUSTOM_ID = /^custom:[0-9a-f]{8,64}$/;
+
+/** Texture ids that always resolve, whatever this browser has stored. */
+const BUILTIN_TEXTURES = new Set<string>(BUILTIN_TEXTURE_IDS);
+const BUILTIN_SPRITE_SETS = new Set<string>(BUILTIN_SPRITE_SET_IDS);
+
+/** Where an unknown texture / sprite-set id lands. */
+export const FALLBACK_TEXTURE: TextureId = 'sage';
+export const FALLBACK_SPRITE_SET: SpriteSetId = 'broadleaf';
+
+/**
+ * Reduce an untrusted texture id to something the renderer can resolve.
+ *
+ * A `custom:` id is kept even when this browser has never seen the hash: the
+ * asset may still be on its way in from the file's own embedded copy, and
+ * `src/assets/textures.ts` does the final fallback if it never arrives. Anything
+ * that is neither a built-in nor a well-formed hash is replaced here — silently
+ * rendering a typo'd id as nothing, or letting it reach a `Record` lookup that
+ * returns `undefined`, was the failure mode this guards.
+ */
+function normalizeTextureId(id: unknown, where: string): TextureId {
+  if (typeof id === 'string') {
+    if (BUILTIN_TEXTURES.has(id)) return id as TextureId;
+    if (CUSTOM_ID.test(id)) return id as TextureId;
+  }
+  console.warn(
+    `preset: unknown texture "${String(id)}" in ${where} — falling back to "${FALLBACK_TEXTURE}"`,
+  );
+  return FALLBACK_TEXTURE;
+}
+
+function normalizeSpriteSetId(id: unknown, where: string): SpriteSetId {
+  if (typeof id === 'string') {
+    if (BUILTIN_SPRITE_SETS.has(id)) return id as SpriteSetId;
+    if (CUSTOM_ID.test(id)) return id as SpriteSetId;
+  }
+  console.warn(
+    `preset: unknown sprite set "${String(id)}" in ${where} — falling back to "${FALLBACK_SPRITE_SET}"`,
+  );
+  return FALLBACK_SPRITE_SET;
+}
+
+function normalizeTintMode(mode: unknown): FillStyle['tintMode'] {
+  return mode === 'hue' || mode === 'palette' ? mode : 'palette';
+}
+
+/** Sanitise the asset ids of a fully-merged layer style, in place-ish. */
+function normalizeStyleAssets(style: LayerStyle, where: string): LayerStyle {
+  return {
+    ...style,
+    fill: {
+      ...style.fill,
+      textureId: normalizeTextureId(style.fill.textureId, where),
+      tintMode: normalizeTintMode(style.fill.tintMode),
+    },
+    symbols: {
+      ...style.symbols,
+      spriteSet: normalizeSpriteSetId(style.symbols.spriteSet, where),
+    },
+  };
+}
+
+/**
+ * Shape-check the inline art a project may carry ("Export with images").
+ * Anything malformed is dropped rather than thrown on — a broken image must not
+ * cost the user the rest of their styling.
+ */
+function normalizeAssets(raw: unknown): ProjectAssets | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const isDataUrl = (v: unknown): v is string =>
+    typeof v === 'string' && v.startsWith('data:') && v.includes(',');
+  const textures = Array.isArray(raw.textures)
+    ? raw.textures.filter(
+        (t): t is ProjectAssets['textures'][number] =>
+          isPlainObject(t) && typeof t.hash === 'string' && isDataUrl(t.image),
+      )
+    : [];
+  const spriteSets = Array.isArray(raw.spriteSets)
+    ? raw.spriteSets.filter(
+        (s): s is ProjectAssets['spriteSets'][number] =>
+          isPlainObject(s) &&
+          typeof s.hash === 'string' &&
+          Array.isArray(s.sprites) &&
+          s.sprites.every((x: unknown) => isPlainObject(x) && isDataUrl(x.image)),
+      )
+    : [];
+  if (textures.length === 0 && spriteSets.length === 0) return undefined;
+  return { textures, spriteSets };
+}
+
+/**
+ * Where `parseProject` hands a file's embedded art.
+ *
+ * `src/core` may not depend on `src/assets`, and restoring a blob into
+ * IndexedDB is asynchronous while `parseProject` is not, so the assets module
+ * registers itself here on load (`src/assets/imported.ts`) and the restore runs
+ * in the background. `awaitPendingRestore()` is what keeps the renderer from
+ * declaring an id missing while its bytes are still being written.
+ */
+let assetRestorer: ((assets: ProjectAssets) => void) | null = null;
+
+export function setProjectAssetRestorer(fn: ((assets: ProjectAssets) => void) | null): void {
+  assetRestorer = fn;
+}
+
 export function serializeProject(project: Project, doc?: PlanDocument): string {
   // Styles are keyed by pdf.js OCG object id, which is per-document. Recording
   // the names alongside is what lets `retargetProject` re-key the file onto
@@ -599,26 +715,75 @@ export function parseProject(json: string): Project {
   const styles: Record<string, LayerStyle> = {};
   for (const [id, style] of Object.entries(p.styles ?? {})) {
     const merged = mergeStyle(defaultLayerStyle(), style as DeepPartial<LayerStyle>);
-    // Sub-rules and the fill override come from an untrusted file: reduce both
-    // to the shapes the renderer is allowed to see.
+    // Sub-rules, the fill override and every asset id come from an untrusted
+    // file: reduce them all to shapes the renderer is allowed to see.
     styles[id] = {
-      ...merged,
+      ...normalizeStyleAssets(merged, `layer ${id}`),
       fillOverride: normalizeFillOverride(merged.fillOverride),
-      rules: normalizeRules(merged.rules),
+      rules: normalizeRules(merged.rules).map((rule) => normalizeRuleAssets(rule, id)),
     };
   }
   const layerNames: Record<string, string> = {};
   for (const [id, name] of Object.entries(p.layerNames ?? {})) {
     if (typeof name === 'string') layerNames[id] = name;
   }
+  const background = mergeStyle(
+    defaultBackground(),
+    (p.background ?? undefined) as DeepPartial<BackgroundStyle>,
+  );
+  background.textureId = normalizeTextureId(background.textureId, 'background');
+
+  const assets = normalizeAssets((p as { assets?: unknown }).assets);
+  // Kick the restore off before returning, so the bytes are already on their
+  // way into IndexedDB by the time the first frame asks for them.
+  if (assets) assetRestorer?.(assets);
+
   return {
     version: 1,
     name: typeof p.name === 'string' ? p.name : 'Imported',
     styles,
-    background: mergeStyle(defaultBackground(), (p.background ?? undefined) as DeepPartial<BackgroundStyle>),
+    background,
     order: Array.isArray(p.order) ? p.order.filter((x) => typeof x === 'string') : [],
     post: mergeStyle(defaultPost(), (p.post ?? undefined) as DeepPartial<PostStyle>),
     layerNames,
+    ...(assets ? { assets } : {}),
+  };
+}
+
+/** A sub-rule's style patch names asset ids too — only when it overrides them. */
+function normalizeRuleAssets(rule: LayerRule, layerId: string): LayerRule {
+  const fill = rule.style.fill;
+  const symbols = rule.style.symbols;
+  const where = `rule ${rule.id} on layer ${layerId}`;
+  if (fill?.textureId === undefined && symbols?.spriteSet === undefined && fill?.tintMode === undefined) {
+    return rule;
+  }
+  return {
+    ...rule,
+    style: {
+      ...rule.style,
+      ...(fill
+        ? {
+            fill: {
+              ...fill,
+              ...(fill.textureId === undefined
+                ? {}
+                : { textureId: normalizeTextureId(fill.textureId, where) }),
+              ...(fill.tintMode === undefined
+                ? {}
+                : { tintMode: normalizeTintMode(fill.tintMode) }),
+            },
+          }
+        : {}),
+      ...(symbols?.spriteSet === undefined
+        ? {}
+        : {
+            symbols: {
+              ...symbols,
+              spriteSet: normalizeSpriteSetId(symbols.spriteSet, where),
+            },
+          }),
+    },
   };
 }
 

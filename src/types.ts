@@ -245,18 +245,79 @@ export type BlendMode =
  * `sage` is the ground texture the reference render uses — see
  * `samples/STYLE-NOTE.md`, which is authoritative on the look.
  */
-export type TextureId =
-  | 'sage'
-  | 'grass'
-  | 'meadow'
-  | 'sand'
-  | 'water'
-  | 'soil'
-  | 'gravel'
-  | 'paper'
-  | 'concrete'
-  | 'canopy'
-  | 'moody-green';
+export const BUILTIN_TEXTURE_IDS = [
+  'sage',
+  'grass',
+  'meadow',
+  'sand',
+  'water',
+  'soil',
+  'gravel',
+  'paper',
+  'concrete',
+  'canopy',
+  'moody-green',
+] as const;
+
+export type BuiltinTextureId = (typeof BUILTIN_TEXTURE_IDS)[number];
+
+/**
+ * An imported asset id: the literal prefix `custom:` plus the first 16 hex
+ * digits of the SHA-256 of the source bytes.
+ *
+ * Content addressing is deliberate: a project file references art by hash, so
+ * re-importing the same PNG on another machine resolves the same id, and two
+ * projects that use the same image share one copy in IndexedDB. See
+ * `src/assets/imported.ts`.
+ */
+export type CustomAssetId = `custom:${string}`;
+
+/**
+ * Either a built-in procedural recipe (see src/assets/textures.ts) or an
+ * imported bitmap (`custom:<hash>`, see src/assets/imported.ts).
+ * `sage` is the ground texture the reference render uses — see
+ * `samples/STYLE-NOTE.md`, which is authoritative on the look.
+ */
+export type TextureId = BuiltinTextureId | CustomAssetId;
+
+/**
+ * How an imported bitmap is made to tile.
+ *
+ * * `'blend'` (default) — offset the image by half a tile in both axes, which
+ *   moves the original (mismatched) borders into the middle of the tile and
+ *   makes the new border a continuous slice of the interior, then heal the
+ *   resulting cross seam with a feathered gradient correction. The wrap is
+ *   seamless *by construction*; only the interior repair is approximate.
+ * * `'mirror'` — mirror the image into all four quadrants. Always perfectly
+ *   seamless, at the cost of visible bilateral symmetry.
+ * * `'none'` — use the image as-is (right for art that already tiles).
+ */
+export type SeamlessMode = 'mirror' | 'blend' | 'none';
+
+/** A texture imported by the user, as listed by the picker. */
+export interface TextureRef {
+  /** `custom:<sha256-16>`. */
+  id: CustomAssetId;
+  /** The full hex hash the id is derived from. */
+  hash: string;
+  /** User-facing name (defaults to the file name). */
+  name: string;
+  seamless: SeamlessMode;
+  /** Edge length of the stored, power-of-two, tileable version. */
+  size: number;
+  /** `Date.now()` at import. */
+  createdAt: number;
+}
+
+/** A set of imported top-down sprites, as listed by the Symbols picker. */
+export interface SpriteSetRef {
+  id: CustomAssetId;
+  hash: string;
+  name: string;
+  /** Number of sprites in the set. */
+  count: number;
+  createdAt: number;
+}
 
 export interface FillStyle {
   mode: 'none' | 'color' | 'texture';
@@ -272,6 +333,20 @@ export interface FillStyle {
   blend: BlendMode;
   /** 0..1 strength of `color` tinting applied over a texture. */
   tint: number;
+  /**
+   * Additive: *how* {@link tint} applies `color` to the texture.
+   *
+   * * `'palette'` (default when unset) — re-tint every texel the way
+   *   `src/assets/raster.ts#retint` re-tints a recipe's palette: the target
+   *   colour's hue/saturation/**lightness** are adopted while each texel keeps
+   *   its own offset from the tile's mean colour. Tinting towards white
+   *   therefore lightens the texture and keeps its contrast, which the old path
+   *   could not do.
+   * * `'hue'` — the original behaviour: a Canvas `'color'` composite, i.e. a
+   *   hue/saturation replace that preserves luminance. Tinting towards white
+   *   just desaturates. Kept because presets were authored against it.
+   */
+  tintMode?: 'palette' | 'hue';
 }
 
 export interface StrokeStyle {
@@ -321,7 +396,15 @@ export interface EffectStyle {
 }
 
 /** Procedural sprite families (see src/assets/sprites.ts). */
-export type SpriteSetId = 'broadleaf' | 'conifer' | 'olive' | 'shrub' | 'mixed';
+export const BUILTIN_SPRITE_SET_IDS = ['broadleaf', 'conifer', 'olive', 'shrub', 'mixed'] as const;
+
+export type BuiltinSpriteSetId = (typeof BUILTIN_SPRITE_SET_IDS)[number];
+
+/**
+ * A procedural family, or an imported set of top-down PNGs
+ * (`custom:<hash>`, see src/assets/imported.ts).
+ */
+export type SpriteSetId = BuiltinSpriteSetId | CustomAssetId;
 
 export interface SymbolStyle {
   /**
@@ -567,6 +650,45 @@ export interface Project {
    * file simply has no names to match on.
    */
   layerNames?: Record<string, string>;
+  /**
+   * Optional inline copies of the imported art this project references.
+   *
+   * A project normally names custom textures / sprite sets by hash only, so the
+   * JSON stays small and two projects share one copy in IndexedDB. "Export with
+   * images" additionally embeds the source bitmaps as data URLs, which makes
+   * the file self-contained — importing it on another machine restores them
+   * into IndexedDB under the same hashes (see
+   * `src/assets/imported.ts#restoreProjectAssets`).
+   */
+  assets?: ProjectAssets;
+}
+
+/** One imported texture, inlined into a project file. */
+export interface EmbeddedTexture {
+  hash: string;
+  name: string;
+  seamless: SeamlessMode;
+  /** `data:image/...;base64,…` of the **original** upload, not the tile. */
+  image: string;
+}
+
+/** One imported sprite set, inlined into a project file. */
+export interface EmbeddedSpriteSet {
+  hash: string;
+  name: string;
+  sprites: {
+    /** `data:image/png;base64,…` of the trimmed, centred sprite. */
+    image: string;
+    /** Canopy radius as a fraction of the sprite's half-size, 0..1. */
+    radiusFrac: number;
+  }[];
+  /** Whether the set draws a synthesised drop shadow under each sprite. */
+  autoShadow: boolean;
+}
+
+export interface ProjectAssets {
+  textures: EmbeddedTexture[];
+  spriteSets: EmbeddedSpriteSet[];
 }
 
 export interface PostStyle {

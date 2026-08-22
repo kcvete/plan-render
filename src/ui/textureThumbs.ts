@@ -8,6 +8,7 @@
  * {@link setTextureThumbProvider} with something backed by `generateTexture`.
  */
 
+import { importedLabel, importedThumbUrl, isCustomId } from '../assets/imported';
 import type { TextureId } from '../types';
 import { clamp } from './dom';
 
@@ -85,8 +86,21 @@ export function setTextureThumbProvider(
   cache.clear();
 }
 
-/** A `data:` URL for a small swatch of `id`. Cached per (id, size). */
+/**
+ * A `data:` URL for a small swatch of `id`. Cached per (id, size).
+ *
+ * Imported textures answer from the store's own stored thumbnail, which is a
+ * real downscale of the tile rather than one of the hand-painted
+ * approximations below — and, crucially, is available synchronously, because
+ * this is called during a layout pass. An import whose metadata has not been
+ * hydrated yet falls through to the built-in painter, and the picker repaints
+ * when `onImportedAssetsChanged` fires.
+ */
 export function textureThumbUrl(id: TextureId, size = 48): string {
+  if (isCustomId(id)) {
+    const thumb = importedThumbUrl(id);
+    if (thumb) return thumb;
+  }
   const key = `${id}:${size}`;
   const hit = cache.get(key);
   if (hit) return hit;
@@ -94,6 +108,12 @@ export function textureThumbUrl(id: TextureId, size = 48): string {
   const url = external ?? paint(id, size);
   cache.set(key, url);
   return url;
+}
+
+/** Display name for any texture id, built-in or imported. */
+export function textureLabel(id: TextureId): string {
+  if (isCustomId(id)) return importedLabel(id);
+  return TEXTURE_LABELS[id] ?? id;
 }
 
 function paint(id: TextureId, size: number): string {
@@ -165,4 +185,9 @@ function hash(s: string): number {
 /** Flat stand-in colour for a texture — used by chips and cheap previews. */
 export function textureBaseColor(id: TextureId): string {
   return (RECIPES[id] ?? RECIPES.sage).base;
+}
+
+/** Drop the memoised swatches — e.g. after an import is deleted or renamed. */
+export function clearTextureThumbCache(): void {
+  cache.clear();
 }

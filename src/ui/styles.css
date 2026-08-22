@@ -808,3 +808,136 @@
   .pr-main { grid-template-columns: 172px minmax(0, 1fr) 244px; }
   .pr-brand { display: none; }
 }
+
+/* ------------------------------------------------------------------ */
+/* Imported assets — picker extras and the import dialog               */
+/* ------------------------------------------------------------------ */
+
+.pr-hidden-file { display: none; }
+
+/* A "Imported" divider between the built-in entries and the user's own. */
+.pr-tex-sep {
+  padding: 6px 9px 3px;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--pr-text-faint);
+  border-top: 1px solid #262a30;
+  margin-top: 3px;
+}
+
+/*
+ * The import row is pinned to the bottom of the (scrolling) menu: with eleven
+ * built-ins plus however many imports, it would otherwise be the one entry the
+ * user has to go looking for.
+ */
+.pr-tex-add {
+  position: sticky;
+  bottom: -4px;
+  margin-top: 3px;
+  color: var(--pr-text-dim);
+  background: #1e2125;
+  border-top: 1px solid #262a30;
+  border-radius: 0 0 4px 4px;
+}
+.pr-tex-add:hover { color: var(--pr-text); background: #2a2e34; }
+.pr-tex-add > svg { width: 20px; flex: 0 0 20px; }
+
+.pr-tex-del {
+  margin-left: auto;
+  padding: 0 5px;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--pr-text-faint);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.pr-tex-del:hover { color: var(--pr-danger, #d98878); background: #33383f; }
+
+.pr-tex.is-drop .pr-tex-button {
+  border-color: var(--pr-accent-dim);
+  background: #262d26;
+}
+
+/* --- modal ---------------------------------------------------------- */
+
+.pr-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 12, 14, 0.72);
+}
+
+.pr-modal {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  display: flex;
+  flex-direction: column;
+  background: #1b1e23;
+  border: 1px solid #2c3138;
+  border-radius: 8px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+
+.pr-modal-head {
+  padding: 12px 14px;
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
+  color: var(--pr-text);
+  border-bottom: 1px solid #262a30;
+}
+
+.pr-modal-body {
+  padding: 12px 14px;
+  overflow-y: auto;
+}
+
+.pr-modal-foot {
+  padding: 10px 14px;
+  border-top: 1px solid #262a30;
+}
+
+.pr-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/*
+ * The candidate tile drawn 2 x 2: `background-size: 50%` repeats it exactly
+ * four times, so any seam runs down the middle of the square where the eye can
+ * find it. This is the whole point of the dialog.
+ */
+.pr-tile-preview {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 5px;
+  border: 1px solid #2c3138;
+  background-color: #14161a;
+  background-size: 50% 50%;
+  background-repeat: repeat;
+  background-position: center;
+}
+
+.pr-sprite-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 5px;
+  border: 1px solid #2c3138;
+  background:
+    repeating-conic-gradient(#20242a 0% 25%, #191c21 0% 50%) 50% / 12px 12px;
+}
+
+.pr-sprite-chip {
+  width: 52px;
+  height: 52px;
+  border-radius: 4px;
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+}

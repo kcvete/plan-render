@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "dump-layers": "tsx scripts/dump-layers.ts",
     "screenshot": "tsx scripts/screenshot.ts",
+    "custom-texture": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/custom-texture-check.ts",
     "preview-assets": "tsx scripts/preview-assets.ts",
     "ui-preview": "tsx scripts/ui-preview.ts",
     "test:engine": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/engine-test.ts",
