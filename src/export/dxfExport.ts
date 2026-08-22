@@ -65,6 +65,15 @@ import type {
   Rect,
 } from '../types';
 import {
+  buildAnnotations,
+  loadSwatchAssets,
+  renderSwatchCanvas,
+  swatchFallbackColor,
+  swatchIsFlat,
+  type AnnotShape,
+} from '../engine/annotations';
+import { canvasToBlob, type AnyCanvas } from '../engine/canvas';
+import {
   DxfWriter,
   INSUNITS,
   LW_DEFAULT,
@@ -144,6 +153,11 @@ export interface DxfExportOptions {
    * one — but a CAD deliverable usually wants the geometry back.
    */
   includeHiddenStrokes?: boolean;
+  /**
+   * Write the north arrow, scale bar and legend onto a single `ANNOTATIONS`
+   * layer — lines and TEXT, with each legend chip as an `IMAGE`. Default `true`.
+   */
+  annotations?: boolean;
   /** Base name for the `.dxf` and its images. Default from `project.name`. */
   baseName?: string;
   /** Override the raster renderer (defaults to the engine one). */
@@ -188,6 +202,22 @@ export interface DxfExportResult {
 const PT_TO_MM = 25.4 / 72;
 const DEFAULT_TOLERANCE = 0.1;
 const DEFAULT_IMAGE_DPI = 150;
+
+/** The one layer every annotation entity goes on. */
+export const DXF_ANNOTATION_LAYER = 'ANNOTATIONS';
+
+/**
+ * Ascender / em-box-middle offsets above the baseline, in em.
+ *
+ * The annotation IR anchors text the way Canvas does (`top` / `middle` /
+ * `alphabetic`); DXF `TEXT` only has a baseline origin, so the other two are
+ * approximated from Helvetica's metrics — the same constants the PDF writer
+ * uses, so the two exports place a legend row identically.
+ */
+const DXF_TEXT_ASCENT = 0.73;
+const DXF_TEXT_MIDDLE = 0.32;
+/** Mean glyph advance as a fraction of the em; see `fitLabel` in the engine. */
+const DXF_EM_WIDTH = 0.58;
 
 /**
  * Cap on a single layer raster.
@@ -656,6 +686,21 @@ interface LayerPlan {
  * The images are returned rather than written: the browser hands them to
  * {@link exportDxfZip}, and the Node harness writes them next to the `.dxf`.
  */
+
+/**
+ * `canvasToBlob`, but a failure returns `null` instead of throwing.
+ *
+ * A legend chip that cannot be rastered falls back to a solid HATCH; losing the
+ * whole DXF over one 35 × 20 pt swatch would be absurd.
+ */
+async function canvasToBlobSafe(canvas: AnyCanvas): Promise<Blob | null> {
+  try {
+    return await canvasToBlob(canvas);
+  } catch {
+    return null;
+  }
+}
+
 export async function exportDxf(
   doc: PlanDocument,
   project: Project,
@@ -1087,6 +1132,184 @@ export async function exportDxf(
     }
   }
 
+  /* ---- 5. annotations ---- */
+  // North arrow, scale bar and legend, all on one `ANNOTATIONS` layer so a CAD
+  // user can freeze the presentation furniture in a single click. Geometry goes
+  // out as LWPOLYLINE / CIRCLE / TEXT; a legend chip whose material is a
+  // texture or a sprite becomes an IMAGE, and a flat one a solid HATCH.
+  if (opts.annotations !== false) {
+    const parts = buildAnnotations(doc, project);
+    const shapes: AnnotShape[] = [...parts.legend, ...parts.scaleBar, ...parts.north];
+    if (shapes.length > 0) {
+      const annotLayer = names.unique(DXF_ANNOTATION_LAYER, 'ANNOTATIONS_1');
+      writer.addLayer({
+        name: annotLayer,
+        trueColor: parseHexColor(parts.settings.legend.color) ?? 0x2f3630,
+        aci: nearestAci(parseHexColor(parts.settings.legend.color) ?? 0x2f3630),
+        lineType: 'CONTINUOUS',
+        lineWeight: LW_DEFAULT,
+      });
+
+      const swatchAssets = await loadSwatchAssets(
+        parts.entries.filter((e) => !swatchIsFlat(e)),
+        Math.max(2, imageDpi / 72),
+      );
+      let swatchSeq = 0;
+
+      const poly = (pts: number[], closed: boolean, rgb: number, opacity: number): void => {
+        const points: DxfPoint[] = [];
+        for (let i = 0; i < pts.length; i += 2) points.push({ x: X(pts[i]), y: Y(pts[i + 1]) });
+        if (points.length < 2) return;
+        emit({
+          type: 'LWPOLYLINE',
+          layer: annotLayer,
+          points,
+          closed,
+          trueColor: rgb,
+          aci: nearestAci(rgb),
+          opacity: clamp01(opacity),
+        });
+      };
+      const solid = (pts: number[], rgb: number, opacity: number): void => {
+        const points: DxfPoint[] = [];
+        for (let i = 0; i < pts.length; i += 2) points.push({ x: X(pts[i]), y: Y(pts[i + 1]) });
+        if (points.length < 3) return;
+        emit({
+          type: 'HATCH',
+          layer: annotLayer,
+          loops: [{ points }],
+          style: 0,
+          trueColor: rgb,
+          aci: nearestAci(rgb),
+          opacity: clamp01(opacity),
+        });
+      };
+      const rectPts = (x: number, y: number, w: number, h: number): number[] => [
+        x, y, x + w, y, x + w, y + h, x, y + h,
+      ];
+
+      for (const shape of shapes) {
+        throwIfAborted(opts.signal);
+        switch (shape.kind) {
+          case 'poly': {
+            const alpha = shape.alpha ?? 1;
+            const fill = parseHexColor(shape.fill ?? null);
+            if (fill !== null && shape.closed) solid(shape.points, fill, alpha);
+            const stroke = parseHexColor(shape.stroke ?? null);
+            if (stroke !== null && (shape.width ?? 0) > 0) {
+              poly(shape.points, shape.closed, stroke, alpha);
+            } else if (fill !== null && !shape.closed) {
+              poly(shape.points, false, fill, alpha);
+            }
+            break;
+          }
+          case 'circle': {
+            const alpha = shape.alpha ?? 1;
+            const rgb =
+              parseHexColor(shape.stroke ?? null) ?? parseHexColor(shape.fill ?? null) ?? 0x000000;
+            emit({
+              type: 'CIRCLE',
+              layer: annotLayer,
+              cx: X(shape.cx),
+              cy: Y(shape.cy),
+              r: shape.r * unitsPerPt,
+              trueColor: rgb,
+              aci: nearestAci(rgb),
+              opacity: clamp01(alpha),
+            });
+            break;
+          }
+          case 'rect': {
+            const alpha = shape.alpha ?? 1;
+            const pts = rectPts(shape.x, shape.y, shape.w, shape.h);
+            const fill = parseHexColor(shape.fill ?? null);
+            if (fill !== null) solid(pts, fill, alpha);
+            const stroke = parseHexColor(shape.stroke ?? null);
+            if (stroke !== null && (shape.width ?? 0) > 0) poly(pts, true, stroke, alpha);
+            break;
+          }
+          case 'text': {
+            const str = shape.text.trim();
+            if (str === '') break;
+            const rgb = parseHexColor(shape.color) ?? 0x000000;
+            // Canvas anchors, DXF baselines: shift along the run's own
+            // direction for `align`, and down the page for `baseline`.
+            const width = str.length * shape.size * DXF_EM_WIDTH;
+            const dx =
+              shape.align === 'center' ? -width / 2 : shape.align === 'right' ? -width : 0;
+            const dy =
+              shape.baseline === 'top'
+                ? shape.size * DXF_TEXT_ASCENT
+                : shape.baseline === 'middle'
+                  ? shape.size * DXF_TEXT_MIDDLE
+                  : 0;
+            const theta = ((shape.rotation ?? 0) * Math.PI) / 180;
+            const cos = Math.cos(theta);
+            const sin = Math.sin(theta);
+            emit({
+              type: 'TEXT',
+              layer: annotLayer,
+              x: X(shape.x + dx * cos - dy * sin),
+              y: Y(shape.y + dx * sin + dy * cos),
+              height: Math.max(1e-6, shape.size * unitsPerPt),
+              text: str,
+              // The page is y-down and DXF is y-up, so a clockwise page
+              // rotation is a counter-clockwise DXF one.
+              rotation: -(shape.rotation ?? 0),
+              trueColor: rgb,
+              aci: nearestAci(rgb),
+              opacity: clamp01(shape.alpha ?? 1),
+            });
+            break;
+          }
+          case 'swatch': {
+            const pts = rectPts(shape.x, shape.y, shape.w, shape.h);
+            let placed = false;
+            if (wantImages && !swatchIsFlat(shape.entry)) {
+              const canvas = renderSwatchCanvas(shape, swatchAssets, Math.max(4, imageDpi / 24));
+              const blob = canvas ? await canvasToBlobSafe(canvas) : null;
+              if (canvas && blob) {
+                const name = `${baseName}_legend_${swatchSeq++}.png`;
+                images.push({ name, blob, width: canvas.width, height: canvas.height });
+                const uX = (shape.w * unitsPerPt) / canvas.width;
+                const vY = (shape.h * unitsPerPt) / canvas.height;
+                const defHandle = writer.addImageDef(
+                  {
+                    path: `.\\${name}`,
+                    pixelWidth: canvas.width,
+                    pixelHeight: canvas.height,
+                    unitsPerPixelX: uX,
+                    unitsPerPixelY: vY,
+                  },
+                  `LEGEND_${swatchSeq}`,
+                );
+                writer.addEntity({
+                  type: 'IMAGE',
+                  layer: annotLayer,
+                  imageDef: defHandle,
+                  insert: { x: X(shape.x), y: Y(shape.y + shape.h) },
+                  u: { x: uX, y: 0 },
+                  v: { x: 0, y: vY },
+                  pixelWidth: canvas.width,
+                  pixelHeight: canvas.height,
+                });
+                bump1(annotLayer, 'IMAGE');
+                placed = true;
+              }
+            }
+            if (!placed) {
+              const rgb = parseHexColor(swatchFallbackColor(shape.entry)) ?? 0x7f7f7f;
+              solid(pts, rgb, shape.alpha ?? 1);
+            }
+            const border = parseHexColor(shape.borderColor) ?? 0x000000;
+            poly(pts, true, border, (shape.alpha ?? 1) * 0.55);
+            break;
+          }
+        }
+      }
+    }
+  }
+
   opts.onProgress?.(1);
 
   const layerNames: Record<string, string> = {};
@@ -1193,7 +1416,12 @@ export const renderLayerImageWithEngine: LayerImageRenderer = async ({
     };
 
     const white = engine.createCanvas(width, height);
-    renderer.renderTileInto(white, flatProject(project, '#ffffff'), sub, geom, signal);
+    // `skipAnnotations`: the north arrow / scale bar / legend are written as
+    // their own ANNOTATIONS entities, and must not be baked into every layer's
+    // raster as well.
+    renderer.renderTileInto(white, flatProject(project, '#ffffff'), sub, geom, signal, false, {
+      skipAnnotations: true,
+    });
     const wdata = context2d(white).getImageData(0, 0, width, height);
     // Only the white pass's *pixels* are needed from here on. Releasing its
     // backing store before the black canvas is allocated keeps the peak at
@@ -1202,7 +1430,9 @@ export const renderLayerImageWithEngine: LayerImageRenderer = async ({
     white.height = 0;
 
     const black = engine.createCanvas(width, height);
-    renderer.renderTileInto(black, flatProject(project, '#000000'), sub, geom, signal);
+    renderer.renderTileInto(black, flatProject(project, '#000000'), sub, geom, signal, false, {
+      skipAnnotations: true,
+    });
     const bctx = context2d(black);
     const bdata = bctx.getImageData(0, 0, width, height);
 

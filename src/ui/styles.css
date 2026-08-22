@@ -808,3 +808,86 @@
   .pr-main { grid-template-columns: 172px minmax(0, 1fr) 244px; }
   .pr-brand { display: none; }
 }
+
+/* ------------------------------------------------------------------ */
+/* Colour palette strip (src/ui/palette.ts)                            */
+/* ------------------------------------------------------------------ */
+
+.pr-colorfield { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+
+.pr-palette { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+
+.pr-pal-strip { display: flex; flex-wrap: wrap; gap: 2px; }
+
+/* The recents sit behind a hairline divider so "in the drawing" and
+   "I used this" never read as one list. */
+.pr-pal-recent {
+  padding-left: 5px;
+  margin-left: 1px;
+  border-left: 1px solid var(--pr-line);
+}
+
+.pr-pal-chip {
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.pr-pal-chip:hover {
+  border-color: var(--pr-accent);
+  transform: scale(1.18);
+}
+
+/* ------------------------------------------------------------------ */
+/* Annotations (src/ui/pageTab.ts)                                     */
+/* ------------------------------------------------------------------ */
+
+.pr-scale-num { width: 84px; }
+.pr-scale-note { margin: 0; }
+
+.pr-place-btn {
+  width: 100%;
+  height: 24px;
+  border: 1px solid var(--pr-line);
+  border-radius: 4px;
+  background: var(--pr-panel-2);
+  color: var(--pr-text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+
+.pr-place-btn:hover { color: var(--pr-text); background: #2a2e34; }
+
+.pr-place-btn.is-armed {
+  color: var(--pr-bg);
+  background: var(--pr-accent);
+  border-color: var(--pr-accent);
+}
+
+/* Armed placement: the plan is a target, not something to drag. */
+.pr-stage.is-placing { cursor: crosshair; }
+
+.pr-legend-rows { display: flex; flex-direction: column; gap: 3px; width: 100%; }
+
+.pr-legend-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.2fr);
+  align-items: center;
+  gap: 6px;
+}
+
+.pr-legend-name {
+  color: var(--pr-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pr-legend-label { min-width: 0; width: 100%; }
+
+/* The Page tab's readouts ("1 pt = 0.176 m · page is 594 m across") are full
+   sentences, not the one-line subtitles `.pr-hint` is otherwise used for. */
+.pr-row-wide .pr-hint { white-space: normal; }

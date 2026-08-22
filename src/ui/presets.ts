@@ -583,6 +583,18 @@ export const moody: Preset = {
     'skica',
     'vegetacija',
   ],
+
+  // The presentation furniture. Positions, sizes and the legend's whole layout
+  // are page-relative defaults (`defaultAnnotations` in src/core/project.ts),
+  // which on the sample's 3370 × 2384 pt sheet land in the three empty corners
+  // the plan leaves: legend and scale bar down the left margin, north arrow
+  // bottom-right. The scale bar reads the drawing's own `M 1 : 500` label, so
+  // its metres are the plan's metres and not a guess.
+  annotations: {
+    north: { enabled: true, style: 'needle' },
+    scaleBar: { enabled: true },
+    legend: { enabled: true, title: 'Legend' },
+  },
 };
 
 /* ------------------------------------------------------------------ */
@@ -673,6 +685,18 @@ export const night: Preset = {
     },
   },
   order: moody.order,
+
+  // Same furniture as Moody, inverted for the dark sheet: light ink, a smoked
+  // card instead of a white one.
+  annotations: {
+    north: { enabled: true, style: 'compass', color: '#e8efe3', accent: '#20281f' },
+    scaleBar: { enabled: true, color: '#e8efe3', altColor: '#1b241a' },
+    legend: {
+      enabled: true,
+      color: '#e8efe3',
+      card: { color: '#141a13', opacity: 0.72, borderColor: '#3d4a39' },
+    },
+  },
 };
 
 /* ------------------------------------------------------------------ */
