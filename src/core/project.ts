@@ -10,14 +10,18 @@ import {
   CLOSE_TOLERANCE_PT,
   DEFAULT_RULE_TOLERANCE,
   type BackgroundStyle,
+  type ClipStyle,
+  type ClipTargets,
   type DeepPartial,
   type EffectStyle,
   type FillOverride,
   type FillStyle,
   type LayerRule,
   type LayerStyle,
+  type PatternStyle,
   type PlanDocument,
   type PlanItem,
+  type PlanLayer,
   type PostStyle,
   type Project,
   type RuleMatch,
@@ -34,6 +38,29 @@ export function defaultShadow(): ShadowStyle {
   return { enabled: false, blur: 6, offsetX: 3, offsetY: 4, color: '#000000', opacity: 0.35 };
 }
 
+/**
+ * The neutral hatch: 45° lines at 6 pt, the density a CAD drawing uses for a
+ * generic "some material here" fill.
+ */
+export function defaultPattern(): PatternStyle {
+  return {
+    id: 'lines',
+    spacing: 6,
+    weight: 0.5,
+    angle: 45,
+    cross: false,
+    crossAngle: 90,
+    crossColor: null,
+    background: null,
+    backgroundOpacity: 1,
+  };
+}
+
+/** `fill.pattern`, with the documented default. */
+export function resolvePattern(fill: FillStyle): PatternStyle {
+  return fill.pattern ?? defaultPattern();
+}
+
 export function defaultFill(): FillStyle {
   return {
     mode: 'none',
@@ -44,6 +71,7 @@ export function defaultFill(): FillStyle {
     opacity: 1,
     blend: 'normal',
     tint: 0,
+    pattern: defaultPattern(),
   };
 }
 
@@ -142,6 +170,149 @@ export function defaultPost(): PostStyle {
   return { exposure: 0, contrast: 0, saturation: 0, temperature: 0 };
 }
 
+/* ------------------------------------------------------------------ */
+/* Clip to boundary                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A clip that is off, and whose "on" state is the safe one: keep what is inside
+ * the boundary, soften the cut by a few points, and touch only the passes that
+ * actually lay down an area — never the linework.
+ */
+export function defaultClip(): ClipStyle {
+  return {
+    enabled: false,
+    mode: 'inside',
+    feather: 6,
+    affectsLayers: 'fills',
+    fillOverride: 'closed',
+    shadow: {
+      enabled: true,
+      blur: 22,
+      offsetX: 5,
+      offsetY: 12,
+      color: '#5f5f54',
+      opacity: 0.42,
+    },
+  };
+}
+
+/** `clip.fillOverride`, with the documented default (`'closed'`, not `'source'`). */
+export function resolveClipFillOverride(clip: ClipStyle): FillOverride {
+  return clip.fillOverride ?? 'closed';
+}
+
+/** The clip on a project, or `null` when there is none / it is switched off. */
+export function activeClip(project: Project): ClipStyle | null {
+  const clip = project.clip;
+  if (!clip || !clip.enabled) return null;
+  return clip;
+}
+
+/**
+ * The document layer a clip names.
+ *
+ * `layerId` wins when it resolves — but ids are per-document (see
+ * `PlanLayer.id`), so a preset or an imported JSON names the boundary by
+ * `layerName` and this is where that becomes a layer again.
+ */
+export function resolveClipLayer(doc: PlanDocument, clip: ClipStyle): PlanLayer | null {
+  if (clip.layerId) {
+    const byId = doc.layerById.get(clip.layerId);
+    if (byId) return byId;
+  }
+  if (clip.layerName) {
+    const wanted = key(clip.layerName);
+    for (const layer of doc.layers) if (key(layer.name) === wanted) return layer;
+  }
+  return null;
+}
+
+/**
+ * Does a pass lay down an *area*?
+ *
+ * The test behind {@link ClipTargets} `'fills'`: a styled fill, a symbol
+ * scatter, or — when the style leaves the paint alone — the PDF's own fills.
+ * A layer that only strokes answers `false` and stays unclipped.
+ */
+export function passPaintsArea(style: LayerStyle, items: readonly PlanItem[]): boolean {
+  if (style.fill.mode !== 'none') return true;
+  if (style.symbols.mode !== 'none') return true;
+  for (const item of items) {
+    if (item.kind === 'fill' || item.kind === 'fillstroke' || item.kind === 'image') return true;
+  }
+  return false;
+}
+
+/**
+ * Is this pass one the clip masks?
+ *
+ * `layerName` is matched case-insensitively, and an entry may address a single
+ * sub-rule as `name#ruleId`, which is how a preset clips a layer's ground-texture
+ * rule while leaving the same layer's hatch strokes alone.
+ */
+export function clipTargetsPass(
+  clip: ClipStyle,
+  pass: {
+    layerId: string;
+    layerName: string;
+    ruleId: string | null;
+    style: LayerStyle;
+    items: readonly PlanItem[];
+  },
+): boolean {
+  const targets: ClipTargets = clip.affectsLayers;
+  if (targets === 'all') return true;
+  if (targets === 'fills' || !Array.isArray(targets)) {
+    return passPaintsArea(pass.style, pass.items);
+  }
+  const id = pass.layerId;
+  const name = key(pass.layerName);
+  for (const raw of targets) {
+    if (typeof raw !== 'string') continue;
+    const hash = raw.lastIndexOf('#');
+    const who = hash > 0 ? raw.slice(0, hash) : raw;
+    const rule = hash > 0 ? raw.slice(hash + 1) : null;
+    if (rule !== null && rule !== pass.ruleId) continue;
+    if (who === id || key(who) === name) return true;
+  }
+  return false;
+}
+
+/** Coerce an unknown `affectsLayers` to a legal {@link ClipTargets}. */
+export function normalizeClipTargets(raw: unknown): ClipTargets {
+  if (raw === 'all' || raw === 'fills') return raw;
+  if (Array.isArray(raw)) {
+    const out = raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    return out.length ? out : 'fills';
+  }
+  return 'fills';
+}
+
+/**
+ * Validate + own a clip coming from a preset or an untrusted JSON file.
+ * Returns `undefined` for anything that is not an object, which is the
+ * "no clip" state `Project.clip` documents.
+ */
+export function normalizeClip(raw: unknown): ClipStyle | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const base = defaultClip();
+  const merged = mergeStyle(base, raw as DeepPartial<ClipStyle>);
+  const clip: ClipStyle = {
+    ...merged,
+    enabled: merged.enabled === true,
+    mode: merged.mode === 'outside' ? 'outside' : 'inside',
+    feather: Number.isFinite(merged.feather) ? Math.max(0, merged.feather) : base.feather,
+    affectsLayers: normalizeClipTargets(merged.affectsLayers),
+    fillOverride: normalizeFillOverride(merged.fillOverride ?? 'closed'),
+    shadow: { ...base.shadow, ...merged.shadow },
+  };
+  if (typeof merged.layerId !== 'string' || !merged.layerId) delete clip.layerId;
+  if (typeof merged.layerName !== 'string' || !merged.layerName) delete clip.layerName;
+  if (typeof merged.ruleId !== 'string' || !merged.ruleId) delete clip.ruleId;
+  return clip;
+}
+
 /** A project that reproduces the PDF as-is: source colours, no effects. */
 export function createProject(doc: PlanDocument, name = 'Untitled'): Project {
   const styles: Record<string, LayerStyle> = {};
@@ -185,6 +356,12 @@ export interface Preset {
   layers: Record<string, DeepPartial<LayerStyle>>;
   /** Explicit paint order by layer name, back to front. Unlisted layers keep doc order. */
   order?: string[];
+  /**
+   * Clip the render to a site boundary. A preset names the boundary by
+   * `layerName` (ids differ per PDF) and `applyPreset` resolves it against the
+   * loaded document.
+   */
+  clip?: DeepPartial<ClipStyle>;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -549,6 +726,19 @@ export function applyPreset(doc: PlanDocument, preset: Preset): Project {
   project.background = mergeStyle(project.background, preset.background);
   project.post = mergeStyle(project.post, preset.post);
 
+  if (preset.clip) {
+    // A preset is a module-level constant, so this has to come back as owned
+    // data — `normalizeClip` clones through `mergeStyle` onto a fresh default.
+    const clip = normalizeClip(preset.clip);
+    if (clip) {
+      // Resolve the named boundary to this document's OCG id now, so the engine
+      // never has to guess and the UI's layer picker shows the right row.
+      const layer = resolveClipLayer(doc, clip);
+      if (layer) clip.layerId = layer.id;
+      project.clip = clip;
+    }
+  }
+
   if (preset.order) {
     const idsByName = new Map<string, string[]>();
     for (const l of doc.layers) {
@@ -583,6 +773,12 @@ export function serializeProject(project: Project, doc?: PlanDocument): string {
   // the names alongside is what lets `retargetProject` re-key the file onto
   // another PDF (or the same drawing re-exported with different ids).
   const out: Project = doc ? { ...project, layerNames: layerNameMap(doc) } : project;
+  // Same reason the names are recorded: `clip.layerId` is per-document, so the
+  // boundary is written out by name as well or an imported preset clips nothing.
+  if (doc && out.clip?.layerId) {
+    const layer = doc.layerById.get(out.clip.layerId);
+    if (layer) out.clip = { ...out.clip, layerName: layer.name };
+  }
   return JSON.stringify(out, null, 2);
 }
 
@@ -611,7 +807,7 @@ export function parseProject(json: string): Project {
   for (const [id, name] of Object.entries(p.layerNames ?? {})) {
     if (typeof name === 'string') layerNames[id] = name;
   }
-  return {
+  const project: Project = {
     version: 1,
     name: typeof p.name === 'string' ? p.name : 'Imported',
     styles,
@@ -620,6 +816,9 @@ export function parseProject(json: string): Project {
     post: mergeStyle(defaultPost(), (p.post ?? undefined) as DeepPartial<PostStyle>),
     layerNames,
   };
+  const clip = normalizeClip(p.clip);
+  if (clip) project.clip = clip;
+  return project;
 }
 
 /* ------------------------------------------------------------------ */
@@ -712,8 +911,21 @@ export function retargetProject(doc: PlanDocument, imported: Project): RetargetR
     }
   }
 
+  // The clip's boundary is a layer reference too: re-key it through the same
+  // map, then fall back to the recorded name (which is how a preset exported
+  // from another PDF still finds `območje`).
+  let clip = imported.clip;
+  if (clip) {
+    const mapped = clip.layerId ? remap.get(clip.layerId) : undefined;
+    const direct = mapped ?? (clip.layerId && doc.layerById.has(clip.layerId) ? clip.layerId : undefined);
+    const layer = direct ? (doc.layerById.get(direct) ?? null) : resolveClipLayer(doc, clip);
+    clip = layer
+      ? { ...clip, layerId: layer.id, layerName: layer.name }
+      : { ...clip, layerId: undefined };
+  }
+
   return {
-    project: { ...imported, styles, order, layerNames: layerNameMap(doc) },
+    project: { ...imported, styles, order, layerNames: layerNameMap(doc), clip },
     total: Object.keys(imported.styles).length,
     byId,
     byName,

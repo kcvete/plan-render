@@ -278,7 +278,19 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
   const dxfHint = el('span', { class: 'pr-size-hint' });
   const dxfBtn = el(
     'button',
-    { class: 'pr-btn', attrs: { type: 'button', title: 'Export layered DXF (AutoCAD 2018) + rasters, as a zip' } },
+    {
+      class: 'pr-btn',
+      attrs: {
+        type: 'button',
+        title:
+          'Export layered DXF (AutoCAD 2018) + rasters, as a zip.\n' +
+          // A DXF is a CAD interchange file, not a picture: the receiving
+          // draughtsman wants the drawing whole, and a boundary mask baked into
+          // the geometry (or into the layer rasters) is not something they can
+          // undo. The clip is a presentation choice and stays in the PNG/PDF.
+          'Clip to boundary is ignored — the DXF carries the whole drawing.',
+      },
+    },
     icon('download'),
     el('span', { text: 'Export DXF' }),
   );
@@ -326,6 +338,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     store.setStatus('Exporting DXF…');
     try {
       const { exportDxfZip } = await import('../export/dxfExport');
+      // `exportDxf` drops `project.clip` itself — see the button's tooltip.
       const { blob, result, filename } = await exportDxfZip(doc, project, {
         ...request,
         onProgress: (fraction) => store.setBusy(true, fraction),

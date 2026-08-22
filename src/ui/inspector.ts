@@ -26,21 +26,28 @@
  */
 
 import {
+  defaultClip,
   itemAcceptsFill,
   layerRules,
   matchesRule,
   patchRuleStyle,
   resolveFillOverride,
+  resolvePattern,
   resolveStrokeMode,
   ruleFromColor,
   ruleLayerStyle,
   styleFor,
 } from '../core/project';
+import { PATTERN_IDS, PATTERN_INFO, patternPreset } from '../assets/patterns';
 import type {
   BlendMode,
+  ClipStyle,
+  ClipTargets,
   FillOverride,
+  HatchPatternId,
   LayerRule,
   LayerStyle,
+  PatternStyle,
   PlanDocument,
   PlanItem,
   ShadowStyle,
@@ -607,9 +614,15 @@ export function createInspector(store: Store): Inspector {
         ['none', 'Source colour'],
         ['color', 'Flat colour'],
         ['texture', 'Texture'],
+        ['pattern', 'Hatch pattern'],
       ] as const,
       style.fill.mode,
-      (v) => patch({ fill: { mode: v } }),
+      (v) =>
+        // A hatch carries its own pitch and angle, so switching into it also
+        // neutralises the texture knobs — they *multiply* the hatch (see
+        // `hatchTiles`), and a leftover 0.35 × from a texture preset would make
+        // the pattern come out three times as fine as the numbers on screen.
+        patch(v === 'pattern' ? { fill: { mode: v, scale: 1, rotation: 0 } } : { fill: { mode: v } }),
     );
     const fillColor = colorInput(style.fill.color, (v, c) => patch({ fill: { color: v } }, c));
     const fillTexture = textureSelect(style.fill.textureId, (v) =>
@@ -649,7 +662,15 @@ export function createInspector(store: Store): Inspector {
       patch({ fill: { blend: v as BlendMode } }),
     );
 
-    const colorRow = row('Colour', fillColor.el, 'Flat fill, or the tint applied over a texture');
+    const hatch = hatchControls(resolvePattern(style.fill), (p, c) =>
+      patch({ fill: { pattern: p } }, c),
+    );
+
+    const colorRow = row(
+      'Colour',
+      fillColor.el,
+      'Flat fill, the tint over a texture, or the hatch ink',
+    );
     const textureRow = row('Texture', fillTexture.el);
     const scaleRow = row('Scale', fillScale.el);
     const rotationRow = row('Rotation', fillRotation.el);
@@ -665,6 +686,7 @@ export function createInspector(store: Store): Inspector {
       scaleRow,
       rotationRow,
       tintRow,
+      hatch.el,
       row('Opacity', fillOpacity.el),
       row('Blend', fillBlend.el),
     );
@@ -700,6 +722,8 @@ export function createInspector(store: Store): Inspector {
       scaleRow.hidden = !tex;
       rotationRow.hidden = !tex;
       tintRow.hidden = !tex;
+      hatch.el.hidden = s.fill.mode !== 'pattern';
+      hatch.sync(resolvePattern(s.fill));
       // Nothing on this layer would take a fill, and the override is not
       // opting anything in.
       const inert = census !== null && census.fillableItems === 0 && override === 'source';
@@ -1280,6 +1304,154 @@ export function createInspector(store: Store): Inspector {
       for (const r of texRows) r.hidden = p.background.mode !== 'texture';
     });
     pageSyncers[pageSyncers.length - 1]();
+
+    buildClipSection();
+  }
+
+  /**
+   * The **Clip** section — cut the render to a site boundary.
+   *
+   * Lives on the Page tab because it is a property of the sheet, not of a layer:
+   * one boundary masks many layers, and the site shadow it casts sits under all
+   * of them. The boundary picker lists every OCG in the document — which layer
+   * holds the property line is a fact about the drawing, and
+   * {@link guessBoundaryLayer} only picks the *default* row.
+   */
+  function buildClipSection(): void {
+    const state = store.get();
+    const project = state.project;
+    const doc = state.doc;
+    if (!project || !doc) return;
+
+    const clipOf = (): ClipStyle => store.get().project?.clip ?? defaultClip();
+    const value = clipOf();
+    const patch = (p: DeepPartial<ClipStyle>, continuous = false): void =>
+      store.patchClip(p, { continuous });
+
+    const sec = section('Clip', { open: value.enabled });
+
+    const layerOptions: (readonly [string, string])[] = doc.layers.map((l) => [
+      l.id,
+      l.name || '(unnamed)',
+    ]);
+    if (layerOptions.length === 0) layerOptions.push(['', 'no layers']);
+    let chosen = value.layerId ?? guessBoundaryLayer(doc);
+
+    const writeBoundary = (id: string): DeepPartial<ClipStyle> => ({
+      // Store the name alongside the id: ids are per-document, and the name is
+      // what lets this survive an export/import onto another PDF.
+      layerId: id,
+      layerName: doc.layerById.get(id)?.name ?? undefined,
+    });
+
+    const enabled = checkbox('Clip to boundary', value.enabled, (v) => {
+      // Ticking the box has to *do* something. Without a boundary the engine
+      // finds no shape and renders the sheet unchanged, so the first tick also
+      // commits whichever layer the picker is showing.
+      if (v && !clipOf().layerId) patch({ enabled: v, ...writeBoundary(chosen) });
+      else patch({ enabled: v });
+    });
+    const boundary = select(layerOptions, chosen, (v) => {
+      chosen = v;
+      patch(writeBoundary(v));
+    });
+    const mode = select(
+      [
+        ['inside', 'Keep inside'],
+        ['outside', 'Keep outside'],
+      ] as const,
+      value.mode,
+      (v) => patch({ mode: v }),
+    );
+    const feather = slider({
+      min: 0,
+      max: 40,
+      step: 0.5,
+      value: value.feather,
+      suffix: 'pt',
+      onChange: (v, c) => patch({ feather: v }, c),
+    });
+    const override = select(FILL_OVERRIDES, value.fillOverride ?? 'closed', (v) =>
+      patch({ fillOverride: v }),
+    );
+
+    const targetsKind = (t: ClipTargets): 'fills' | 'all' | 'custom' =>
+      t === 'all' ? 'all' : t === 'fills' ? 'fills' : 'custom';
+    let lastList = Array.isArray(value.affectsLayers) ? value.affectsLayers.join(', ') : '';
+    const targets = select(
+      [
+        ['fills', 'Areas only'],
+        ['all', 'Every layer'],
+        ['custom', 'Named layers…'],
+      ] as const,
+      targetsKind(value.affectsLayers),
+      (v) => {
+        if (v === 'custom') patch({ affectsLayers: parseLayerList(lastList) });
+        else patch({ affectsLayers: v });
+      },
+    );
+    const listField = el('input', {
+      class: 'pr-text',
+      attrs: { type: 'text', spellcheck: 'false', placeholder: 'layer names, comma separated' },
+    });
+    listField.value = lastList;
+    on(listField, 'change', () => {
+      lastList = listField.value;
+      patch({ affectsLayers: parseLayerList(lastList) });
+    });
+
+    const shadow = shadowGroup('Site shadow', value.shadow, (p, c) => patch({ shadow: p }, c));
+
+    const boundaryRow = row('Boundary', boundary.el, 'The layer whose closed paths cut the plate');
+    const modeRow = row('Keep', mode.el);
+    const featherRow = row('Feather', feather.el, 'Soften the cut, in page pt');
+    const overrideRow = row(
+      'Read paths as',
+      override.el,
+      'A CAD site boundary is often one stroke-only polyline',
+    );
+    const targetsRow = row('Applies to', targets.el, 'Areas only leaves linework and labels whole');
+    const listRow = row('Layers', listField, 'Name, or name#ruleId for one sub-rule');
+    const group = el(
+      'div',
+      {},
+      boundaryRow,
+      modeRow,
+      featherRow,
+      overrideRow,
+      targetsRow,
+      listRow,
+      shadow.el,
+    );
+    sec.body.append(wideRow(enabled.el), group);
+    body.appendChild(sec.el);
+
+    const syncClip = (): void => {
+      const v = clipOf();
+      enabled.set(v.enabled);
+      if (v.layerId) {
+        chosen = v.layerId;
+        boundary.set(v.layerId);
+      }
+      mode.set(v.mode);
+      feather.set(v.feather);
+      override.set(v.fillOverride ?? 'closed');
+      const kind = targetsKind(v.affectsLayers);
+      targets.set(kind);
+      if (Array.isArray(v.affectsLayers)) {
+        lastList = v.affectsLayers.join(', ');
+        if (document.activeElement !== listField) listField.value = lastList;
+      }
+      listRow.hidden = kind !== 'custom';
+      // `'outside'` keeps everything *around* the site, so there is no plate to
+      // lift off the paper and the shadow would only ever be wrong.
+      shadow.el.hidden = v.mode === 'outside';
+      shadow.sync(v.shadow);
+      group.hidden = !v.enabled;
+      sec.setBadge(v.enabled ? (v.mode === 'inside' ? 'inside' : 'outside') : null);
+    };
+    pageSyncers.push(syncClip);
+    syncClip();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1346,6 +1518,48 @@ function miniButton(
 }
 
 /** Snap a stored tolerance onto the nearest offered option. */
+/** Names a CAD operator gives the parcel outline, in the languages this tool sees. */
+const BOUNDARY_NAME_HINTS = ['območ', 'obmoc', 'boundary', 'site', 'parcel', 'meja', 'grenz'];
+
+/**
+ * A first guess at which layer holds the site boundary.
+ *
+ * Only a default for the picker — the user can pick any layer. The name hint
+ * comes first because CAD files do label the thing; the fallback is the layer
+ * with the *fewest* items, which is a surprisingly good proxy: a property line
+ * is one polyline (the sample's `območje` is literally a single item) while
+ * every other layer is hundreds or tens of thousands.
+ */
+function guessBoundaryLayer(doc: PlanDocument): string {
+  const layers = doc.layers;
+  if (layers.length === 0) return '';
+  for (const layer of layers) {
+    const name = layer.name.toLowerCase();
+    if (BOUNDARY_NAME_HINTS.some((hint) => name.includes(hint))) return layer.id;
+  }
+  let best = layers[0];
+  for (const layer of layers) {
+    if (layer.itemCount > 0 && (best.itemCount === 0 || layer.itemCount < best.itemCount)) {
+      best = layer;
+    }
+  }
+  return best.id;
+}
+
+/**
+ * The comma-separated "which layers" field.
+ *
+ * Entries are matched by `clipTargetsPass` against a layer id, a layer name, or
+ * `name#ruleId`; commas are the only separator, because CAD layer names contain
+ * spaces (`skica hatchi`) and splitting on whitespace would shred them.
+ */
+function parseLayerList(text: string): string[] {
+  return text
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function nearestTolerance(value: number | undefined): string {
   const target = value ?? 0.08;
   let best = TOLERANCES[1][0];
@@ -1483,6 +1697,143 @@ function sunControls(
       }
       angleCtl.set(angle);
       lengthCtl.set(length);
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Hatch pattern sub-group                                             */
+/* ------------------------------------------------------------------ */
+
+interface HatchControls {
+  el: HTMLElement;
+  sync(value: PatternStyle): void;
+}
+
+/**
+ * The `fill.mode: 'pattern'` controls.
+ *
+ * Picking a family from the menu drops in that family's whole preset rather than
+ * only swapping the `id`: "ANSI31" means 45° lines at a 3.2 pt pitch, and a user
+ * who picks it off a menu means the *look*, not one enum value. Everything below
+ * then stays editable.
+ */
+function hatchControls(
+  value: PatternStyle,
+  patch: (p: DeepPartial<PatternStyle>, continuous: boolean) => void,
+): HatchControls {
+  const kind = select(
+    PATTERN_IDS.map((id) => [id, PATTERN_INFO[id].label] as const),
+    value.id,
+    (v) => patch(patternPreset(v as HatchPatternId), false),
+  );
+  const spacing = slider({
+    min: 0.5,
+    max: 40,
+    step: 0.1,
+    value: value.spacing,
+    suffix: 'pt',
+    onChange: (v, c) => patch({ spacing: v }, c),
+  });
+  const weight = slider({
+    min: 0.05,
+    max: 6,
+    step: 0.05,
+    value: value.weight,
+    suffix: 'pt',
+    onChange: (v, c) => patch({ weight: v }, c),
+  });
+  const angle = slider({
+    min: -180,
+    max: 180,
+    step: 1,
+    value: value.angle,
+    suffix: '°',
+    onChange: (v, c) => patch({ angle: v }, c),
+  });
+  const cross = checkbox('Second line set', value.cross, (v) => patch({ cross: v }, false));
+  const crossAngle = slider({
+    min: 5,
+    max: 175,
+    step: 1,
+    value: value.crossAngle,
+    suffix: '°',
+    onChange: (v, c) => patch({ crossAngle: v }, c),
+  });
+  const crossColor = colorInput(value.crossColor ?? value.background ?? '#ffffff', (v, c) =>
+    patch({ crossColor: v }, c),
+  );
+  // `background: null` is the "no wash" state, so the colour has to be
+  // remembered outside the model or unticking the box would lose it.
+  let lastWash = value.background ?? '#ffffff';
+  const washOn = checkbox('Wash behind', value.background !== null, (v) =>
+    patch({ background: v ? lastWash : null }, false),
+  );
+  const washColor = colorInput(lastWash, (v, c) => {
+    lastWash = v;
+    patch({ background: v }, c);
+  });
+  const washOpacity = slider({
+    min: 0,
+    max: 1,
+    step: 0.01,
+    value: value.backgroundOpacity,
+    onChange: (v, c) => patch({ backgroundOpacity: v }, c),
+  });
+
+  const spacingRow = row('Spacing', spacing.el, 'Pitch in page pt — fixed on the page, not on screen');
+  const weightRow = row('Weight', weight.el, 'Line width, or dot radius');
+  const angleRow = row('Angle', angle.el);
+  const crossRow = wideRow(cross.el);
+  const crossAngleRow = row('Cross angle', crossAngle.el, 'Relative to Angle');
+  const crossColorRow = row('Cross ink', crossColor.el);
+  const washRows = [row('Wash colour', washColor.el), row('Wash opacity', washOpacity.el)];
+
+  const wrap = el(
+    'div',
+    { class: 'pr-subblock' },
+    row('Pattern', kind.el),
+    spacingRow,
+    weightRow,
+    angleRow,
+    crossRow,
+    crossAngleRow,
+    crossColorRow,
+    wideRow(washOn.el),
+    ...washRows,
+  );
+
+  const apply = (v: PatternStyle): void => {
+    // `grid`, `brick`, `crosshatch` and `ansi37` cross by construction; only the
+    // two single-family patterns have a second set to switch on.
+    const crossable = v.id === 'lines' || v.id === 'ansi31';
+    const crossed = crossable ? v.cross : v.id === 'crosshatch' || v.id === 'ansi37';
+    crossRow.hidden = !crossable;
+    crossAngleRow.hidden = !crossed;
+    crossColorRow.hidden = !crossed;
+    // A dot lattice has no direction and no second set.
+    angleRow.hidden = v.id === 'dots';
+    weightRow.hidden = false;
+    const wash = v.background !== null;
+    for (const r of washRows) r.hidden = !wash;
+  };
+  apply(value);
+
+  return {
+    el: wrap,
+    sync(v) {
+      if (v.background !== null) lastWash = v.background;
+      kind.set(v.id);
+      spacing.set(v.spacing);
+      weight.set(v.weight);
+      angle.set(v.angle);
+      cross.set(v.cross);
+      crossAngle.set(v.crossAngle);
+      crossColor.set(v.crossColor ?? lastWash);
+      washOn.set(v.background !== null);
+      washColor.set(lastWash);
+      washOpacity.set(v.backgroundOpacity);
+      apply(v);
     },
   };
 }
