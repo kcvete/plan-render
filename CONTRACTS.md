@@ -318,10 +318,16 @@ that case (`doc.layers.every(l => l.id === NO_LAYER)`), opens the file under
 ## 5. Renderer contract (`src/engine/*`)
 
 ```ts
-export const createRenderer: CreateRenderer;   // (doc, {preferWebGL?}) => Promise<Renderer>
-export const render: RenderFn;                 // (doc, project, {dpi, viewport}) => Promise<RenderResult>
-export const exportPng: ExportPng;             // (doc, project, opts) => Promise<Blob>
+export class PlanRenderer implements Renderer;  // new PlanRenderer(doc, preferWebGL?)
+export function sharedRenderer(doc, preferWebGL?): PlanRenderer;  // one per document
+export function createRenderer(doc, {preferWebGL?}): Promise<Renderer>;  // explicit lifetime
+export function exportPngWith(renderer, project, opts): Promise<Blob>;
 ```
+
+`sharedRenderer` is what the app and both exporters use — it memoises one
+renderer per `PlanDocument` so the raster and batch caches survive between
+frames. `createRenderer` is the escape hatch for a caller that wants to
+`dispose()` on its own schedule; the headless harnesses in `scripts/` use it.
 
 ```ts
 interface Renderer {
@@ -437,8 +443,15 @@ sage style. A separate dark variant may be added as `night`.
 ## 7. UI contract (`src/ui/*`)
 
 ```ts
-export const createPanel: CreatePanel;   // (callbacks) => Panel
+export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel;
+```
 
+`PlanPanelCallbacks` and `PlanPanel` widen the minimum shapes below with the
+members the shipped app needs (`onRender`, `onOpenFile`, `onPageChange`,
+`onExportAllPresets`, `setHint`, `applyPresetById`, …); the bare `Panel` /
+`PanelCallbacks` in `src/types.ts` remain the normative floor.
+
+```ts
 interface Panel {
   mount(root: HTMLElement): void;
   setDocument(doc: PlanDocument): void;

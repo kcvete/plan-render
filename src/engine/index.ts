@@ -2,13 +2,13 @@
  * `src/engine` public surface.
  *
  * The three exports the contract names — `createRenderer`, `render`,
- * `exportPng` — plus the asset injection point and a few diagnostics the UI and
+ * `exportPngWith` — plus the asset injection point and a few diagnostics the UI and
  * the test harness use.
  */
 
-export { createRenderer, render, sharedRenderer, soloProject, PlanRenderer, DEFAULT_MAX_TILE } from './renderer';
+export { createRenderer, sharedRenderer, soloProject, PlanRenderer, DEFAULT_MAX_TILE } from './renderer';
 export type { Prepared, TileGeom, LayerPrep, InteractiveRenderOptions, TilePaintFlags } from './renderer';
-export { exportPng, exportPngDataUrl, exportPngWith, blobToDataUrl } from './export';
+export { exportPngDataUrl, exportPngWith, blobToDataUrl } from './export';
 export { setAssetProvider, usingFallbackAssets, clearAssetCache, TEXTURE_TILE_PT } from './assets';
 export { generateTextureFallback, generateTreeSpritesFallback } from './fallbackAssets';
 export { planSymbols, type SymbolPlan, type SymbolPlacement } from './symbols';

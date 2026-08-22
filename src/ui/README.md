@@ -6,8 +6,7 @@ Owner: **ui agent**. Contract: [`../../CONTRACTS.md#7-ui-contract-srcui`](../../
 
 ```ts
 // src/ui/panel.ts
-export const createPanel: CreatePanel;        // (callbacks) => Panel   (the contract)
-export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel;  // + extras
+export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel;
 
 // src/ui/presets.ts
 export const moody, blueprint, paper, flat, night: Preset;

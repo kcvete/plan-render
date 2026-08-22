@@ -53,6 +53,7 @@ import {
 } from '../core/project';
 import { PATTERN_IDS, PATTERN_INFO, patternPreset } from '../assets/patterns';
 import type {
+  DeepPartial,
   BlendMode,
   ClipStyle,
   ClipTargets,
@@ -95,7 +96,7 @@ import {
 } from './textureThumbs';
 import { createAnnotationPanel, type AnnotationPanel } from './pageTab';
 import { installPaletteSource } from './palette';
-import type { DeepPartial, Store } from './store';
+import type { Store } from './store';
 
 export interface Inspector {
   el: HTMLElement;

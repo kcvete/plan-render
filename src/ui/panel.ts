@@ -1,5 +1,5 @@
 /**
- * `createPanel()` — the whole app shell.
+ * `createPlanPanel()` — the whole app shell.
  *
  * Layout: top bar, left layer list, centre viewport, right inspector.
  *
@@ -21,7 +21,7 @@
  */
 
 import { applyPreset } from '../core/project';
-import type { CreatePanel, Panel, PanelCallbacks, PlanDocument, Project } from '../types';
+import type { Panel, PanelCallbacks, PlanDocument, Project } from '../types';
 import { el, on } from './dom';
 import { createInspector, type Inspector } from './inspector';
 import { createLayerList, type LayerList } from './layerList';
@@ -325,9 +325,5 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
 
   return panel;
 }
-
-/** The `src/types.ts` contract entry point. */
-export const createPanel: CreatePanel = (cb: PanelCallbacks) =>
-  createPlanPanel(cb as PlanPanelCallbacks);
 
 export type { RenderRequest, ViewportPanel };

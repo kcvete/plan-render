@@ -35,6 +35,7 @@ import type {
   LayerStyle,
   PlanDocument,
   PostStyle,
+  DeepPartial,
   Project,
   TextLabel,
 } from '../types';
@@ -48,12 +49,6 @@ import {
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
 /* ------------------------------------------------------------------ */
-
-export type DeepPartial<T> = T extends (infer U)[]
-  ? U[]
-  : T extends object
-    ? { [K in keyof T]?: DeepPartial<T[K]> }
-    : T;
 
 /** Screen view of the page: `scale` is CSS px per page pt. */
 export interface ViewState {

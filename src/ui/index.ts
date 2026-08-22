@@ -1,10 +1,11 @@
 /** `src/ui` public surface. */
 
-export { createPanel, createPlanPanel } from './panel';
+export { createPlanPanel } from './panel';
 export type { PlanPanel, PlanPanelCallbacks } from './panel';
 export type { RenderRequest, ViewportPanel } from './viewport';
 export { createStore, Store } from './store';
-export type { DeepPartial, ExportDpi, StoreEvent, UiState, ViewState } from './store';
+export type { ExportDpi, StoreEvent, UiState, ViewState } from './store';
+export type { DeepPartial } from '../types';
 export {
   blueprint,
   flat,

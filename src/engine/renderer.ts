@@ -53,7 +53,6 @@ import type {
   PlanDocument,
   PlanItem,
   Project,
-  RenderFn,
   RenderOptions,
   RenderResult,
   Renderer,
@@ -1850,7 +1849,3 @@ export function sharedRenderer(doc: PlanDocument, preferWebGL = true): PlanRende
   }
   return renderer;
 }
-
-export const render: RenderFn = async (doc, project, options) => {
-  return await sharedRenderer(doc).render(project, options);
-};

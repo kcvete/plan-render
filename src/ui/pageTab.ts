@@ -24,6 +24,7 @@ import {
 } from '../core/project';
 import { formatMetres, legendBox, planScaleBar } from '../engine/annotations';
 import type {
+  DeepPartial,
   AnnotationSettings,
   LeaderStyle,
   LegendEntry,
@@ -34,7 +35,7 @@ import type {
 } from '../types';
 import { checkbox, colorInput, row, section, select, slider, wideRow } from './controls';
 import { clear, el, on } from './dom';
-import type { DeepPartial, Store } from './store';
+import type { Store } from './store';
 
 export interface AnnotationPanel {
   /** Sections to append to the Page tab, in order. */

@@ -1078,24 +1078,6 @@ export type CreateRenderer = (
   opts?: { preferWebGL?: boolean },
 ) => Promise<Renderer>;
 
-/**
- * Convenience free-function form required by the brief:
- * `render(doc, project, { dpi, viewport })`.
- * Implemented in src/engine/renderer.ts on top of `createRenderer`.
- */
-export type RenderFn = (
-  doc: PlanDocument,
-  project: Project,
-  options: RenderOptions,
-) => Promise<RenderResult>;
-
-/** PNG export helper (src/engine/export.ts). Tiles internally above `maxTile`. */
-export type ExportPng = (
-  doc: PlanDocument,
-  project: Project,
-  options: RenderOptions & { filename?: string },
-) => Promise<Blob>;
-
 /* ------------------------------------------------------------------ */
 /* Assets contract (src/assets/*)                                      */
 /* ------------------------------------------------------------------ */
@@ -1158,12 +1140,17 @@ export interface AssetProvider {
 /* UI contract (src/ui/*)                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * The minimum a panel implementation must accept. `src/ui/panel.ts` widens it
+ * to `PlanPanelCallbacks`; nothing implements the bare form.
+ */
 export interface PanelCallbacks {
   onProjectChange(project: Project): void;
   onExport(dpi: number): void;
   onPresetImport(project: Project): void;
 }
 
+/** The minimum a panel must expose; widened by `PlanPanel`. */
 export interface Panel {
   mount(root: HTMLElement): void;
   setDocument(doc: PlanDocument): void;
@@ -1171,5 +1158,3 @@ export interface Panel {
   destroy(): void;
 }
 
-/** `src/ui/panel.ts#createPanel`. */
-export type CreatePanel = (cb: PanelCallbacks) => Panel;

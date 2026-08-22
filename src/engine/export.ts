@@ -12,7 +12,7 @@
  * invisibly.
  */
 
-import type { ExportPng, Project, RenderOptions } from '../types';
+import type { PlanDocument, Project, RenderOptions } from '../types';
 import {
   CanvasPool,
   canvasFits,
@@ -26,11 +26,6 @@ import {
 import { encodePngStreaming, supportsStreamingPng } from './png';
 import { DEFAULT_MAX_TILE, type PlanRenderer, sharedRenderer } from './renderer';
 import { planBands } from './tiles';
-
-export const exportPng: ExportPng = async (doc, project, options) => {
-  const renderer = sharedRenderer(doc);
-  return await exportPngWith(renderer, project, options);
-};
 
 export async function exportPngWith(
   renderer: PlanRenderer,
@@ -148,11 +143,11 @@ async function exportPngInto(
 
 /** `exportPng` as a `data:` URL — the shape `window.planRender.exportPng` wants. */
 export async function exportPngDataUrl(
-  doc: Parameters<ExportPng>[0],
+  doc: PlanDocument,
   project: Project,
   options: RenderOptions,
 ): Promise<string> {
-  const blob = await exportPng(doc, project, options);
+  const blob = await exportPngWith(sharedRenderer(doc), project, options);
   return await blobToDataUrl(blob);
 }
 
