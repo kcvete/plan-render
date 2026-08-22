@@ -14,6 +14,7 @@ import { parseProject, retargetProject, serializeProject, type RetargetResult } 
 import { exportLayeredPdfReport } from '../export/pdfExport';
 import type { Project } from '../types';
 import { downloadBlob, el, icon, on } from './dom';
+import { requestRecentPanel } from './persist';
 import { presetOptions } from './presets';
 import type { ExportDpi, Store } from './store';
 
@@ -91,6 +92,91 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     el('span', { text: 'Open PDF' }),
   );
   disposers.push(on(openBtn, 'click', () => fileInput.click()));
+
+  const recentBtn = el(
+    'button',
+    {
+      class: 'pr-btn pr-btn-icon',
+      attrs: { type: 'button', title: 'Recent files — resume a saved session' },
+    },
+    clockIcon(),
+    el('span', { class: 'pr-btn-text', text: 'Recent' }),
+  );
+  // The panel that answers this lives in `src/main.ts` (it needs the loader and
+  // the session store); the top bar only asks for it.
+  disposers.push(on(recentBtn, 'click', () => requestRecentPanel()));
+
+  /* --- undo / redo ---------------------------------------------------- */
+
+  const undoBtn = el(
+    'button',
+    { class: 'pr-btn pr-btn-icon', attrs: { type: 'button' } },
+    arrowIcon('undo'),
+  );
+  const redoBtn = el(
+    'button',
+    { class: 'pr-btn pr-btn-icon', attrs: { type: 'button' } },
+    arrowIcon('redo'),
+  );
+  disposers.push(on(undoBtn, 'click', () => store.undo()));
+  disposers.push(on(redoBtn, 'click', () => store.redo()));
+
+  /** Reflect the stack: disabled when there is nothing to go back (or forward) to. */
+  function syncHistory(): void {
+    const h = store.history;
+    undoBtn.disabled = !h.canUndo;
+    redoBtn.disabled = !h.canRedo;
+    undoBtn.title = h.canUndo ? `Undo ${h.undoLabel ?? 'change'} (${MOD}Z)` : `Nothing to undo (${MOD}Z)`;
+    redoBtn.title = h.canRedo
+      ? `Redo ${h.redoLabel ?? 'change'} (⇧${MOD}Z)`
+      : `Nothing to redo (⇧${MOD}Z)`;
+  }
+  syncHistory();
+
+  /*
+   * Shortcuts. Registered here rather than alongside the panel's `f` / `+` / `-`
+   * bindings because the buttons and the keys must stay in lockstep, and because
+   * this is the only place that already knows the platform modifier.
+   *
+   * Text fields keep their own native undo — but a range, a checkbox, a colour
+   * swatch or a select has none, and after a drag *that* is what holds focus, so
+   * those must not swallow Cmd+Z.
+   */
+  disposers.push(
+    on(window, 'keydown', ((ev: KeyboardEvent) => {
+      if (!(ev.metaKey || ev.ctrlKey) || ev.altKey) return;
+      const key = ev.key.toLowerCase();
+      const isUndo = key === 'z' && !ev.shiftKey;
+      const isRedo = (key === 'z' && ev.shiftKey) || key === 'y';
+      if (!isUndo && !isRedo) return;
+      if (isTextEntry(ev.target)) return;
+      ev.preventDefault();
+      if (isUndo) store.undo();
+      else store.redo();
+    }) as EventListener),
+  );
+
+  /*
+   * The gesture brackets the coalescing group: pointer-down holds it open for
+   * however long the drag takes (a slow frame must not split one drag into two
+   * undo steps), pointer-up closes it, so grabbing the same slider again is a
+   * second step.
+   *
+   * The close is deferred by a tick because `<input type=range>` fires its
+   * `change` — the drag's final, non-continuous value — around pointer-up, and
+   * sealing first would land that final value in an entry of its own.
+   */
+  disposers.push(
+    on(window, 'pointerdown', (() => store.beginInteraction()) as EventListener, {
+      capture: true,
+    }),
+    on(window, 'pointerup', (() => {
+      setTimeout(() => store.sealHistory(), 0);
+    }) as EventListener),
+    on(window, 'pointercancel', (() => store.sealHistory()) as EventListener),
+    // A pointer released outside the window never reports its `pointerup`.
+    on(window, 'blur', (() => store.sealHistory()) as EventListener),
+  );
 
   /* --- preset -------------------------------------------------------- */
   const presetSelect = el('select', { class: 'pr-select', attrs: { title: 'Preset' } });
@@ -359,7 +445,8 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       el('span', { class: 'pr-logo', text: '◳' }),
       el('span', { class: 'pr-title', text: 'Plan Render' }),
     ),
-    el('div', { class: 'pr-topbar-group' }, openBtn, docLabel),
+    el('div', { class: 'pr-topbar-group' }, openBtn, recentBtn, docLabel),
+    el('div', { class: 'pr-topbar-group pr-history-group' }, undoBtn, redoBtn),
     status,
     el('div', { class: 'pr-spacer' }),
     el(
@@ -394,7 +481,10 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
 
   disposers.push(
     store.subscribe((state, event) => {
-      if (event === 'document') {
+      if (event === 'history') {
+        syncHistory();
+      } else if (event === 'document') {
+        syncHistory();
         const doc = state.doc;
         docLabel.textContent = doc
           ? `${doc.pageSize.width.toFixed(0)} × ${doc.pageSize.height.toFixed(0)} pt · ${doc.layers.length} layers · ${doc.items.length.toLocaleString()} items`
@@ -425,6 +515,62 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       for (const d of disposers) d();
     },
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Small local widgets                                                  */
+/* ------------------------------------------------------------------ */
+
+/** Platform modifier glyph, for the shortcut hints in the button tooltips. */
+const MOD =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
+    ? '⌘'
+    : 'Ctrl+';
+
+function svg(path: string): SVGSVGElement {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  node.setAttribute('viewBox', '0 0 16 16');
+  node.setAttribute('width', '16');
+  node.setAttribute('height', '16');
+  node.setAttribute('fill', 'none');
+  node.setAttribute('stroke', 'currentColor');
+  node.setAttribute('stroke-width', '1.3');
+  node.setAttribute('stroke-linecap', 'round');
+  node.setAttribute('stroke-linejoin', 'round');
+  node.setAttribute('aria-hidden', 'true');
+  node.innerHTML = path;
+  return node;
+}
+
+/**
+ * Undo / redo arrows. Kept local rather than pushed into `dom.ts`'s icon set:
+ * they are the only two glyphs this feature adds and nothing else wants them.
+ */
+function arrowIcon(dir: 'undo' | 'redo'): SVGSVGElement {
+  const node =
+    dir === 'undo'
+      ? svg('<path d="M3 7.5h6.2a3.3 3.3 0 0 1 0 6.6H6.5"/><path d="M5.8 4.6 2.7 7.5l3.1 2.9"/>')
+      : svg('<path d="M13 7.5H6.8a3.3 3.3 0 0 0 0 6.6h2.7"/><path d="m10.2 4.6 3.1 2.9-3.1 2.9"/>');
+  node.classList.add('pr-history-icon');
+  return node;
+}
+
+function clockIcon(): SVGSVGElement {
+  return svg('<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8V8l2.2 1.6"/>');
+}
+
+/**
+ * Is `target` a field with its own text-editing undo stack? Those keep Cmd+Z;
+ * ranges, checkboxes, colour swatches and selects hand it to the project.
+ */
+function isTextEntry(target: EventTarget | null): boolean {
+  const node = target as HTMLElement | null;
+  if (!node) return false;
+  if (node.isContentEditable) return true;
+  if (node.tagName === 'TEXTAREA') return true;
+  if (node.tagName !== 'INPUT') return false;
+  const type = (node as HTMLInputElement).type;
+  return type === 'text' || type === 'number' || type === 'search' || type === 'url' || type === 'email';
 }
 
 function iconButton(name: string, title: string, fn: () => void): HTMLButtonElement {

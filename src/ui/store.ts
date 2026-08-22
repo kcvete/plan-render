@@ -15,6 +15,16 @@
  *                      Continuous edits (dragging a slider) are batched into one
  *                      callback per `commitDelay` ms; discrete edits flush on the
  *                      next microtask-ish tick. `flush()` forces it.
+ *   `onCommit(fn)`   — every state the history recorded, undo/redo included.
+ *                      This is the autosave hook: it fires for exactly the
+ *                      states a user could later come back to.
+ *
+ * Undo/redo lives here rather than in the panel because this is the only place
+ * that produces a new `Project`. Each mutator hands {@link History} both the new
+ * value and a *coalescing key* derived from the patch's leaf paths, which is
+ * what turns a hundred `input` events from one slider into one undo step. See
+ * `src/ui/history.ts` for the grouping rules. View state — pan, zoom, selection,
+ * dpi — is intentionally not recorded: `setView` and friends never touch it.
  */
 
 import { mergeStyle, styleFor } from '../core/project';
@@ -25,6 +35,12 @@ import type {
   PostStyle,
   Project,
 } from '../types';
+import {
+  coalesceKey,
+  History,
+  patchLabel,
+  type HistoryStatus,
+} from './history';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -69,14 +85,29 @@ export type StoreEvent =
   | 'selection'
   | 'view'
   | 'status'
-  | 'ui';
+  | 'ui'
+  /** The undo/redo stack moved or changed shape — repaint the toolbar buttons. */
+  | 'history';
 
 export type StoreListener = (state: UiState, event: StoreEvent) => void;
 
 export interface StoreOptions {
   /** ms to coalesce continuous edits into one `onProject` call. Default 90. */
   commitDelay?: number;
+  /** Undo entries kept. Default 200. */
+  historyLimit?: number;
+  /** Idle time that closes a coalescing group. Default 400 ms. */
+  historyQuietMs?: number;
 }
+
+/** How a `Project`-replacing call should touch the undo stack. */
+export type HistoryMode =
+  /** Normal: one new undo entry (default). */
+  | 'push'
+  /** Do not record — used by undo/redo themselves. */
+  | 'skip'
+  /** Throw the stack away and make this the base state (a document was opened). */
+  | 'reset';
 
 /* ------------------------------------------------------------------ */
 /* Store                                                               */
@@ -86,12 +117,18 @@ export class Store {
   private state: UiState;
   private listeners = new Set<StoreListener>();
   private projectSinks = new Set<(project: Project) => void>();
+  private commitSinks = new Set<(project: Project) => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pending = false;
   private readonly commitDelay: number;
+  private readonly historyStack: History<Project>;
 
   constructor(opts: StoreOptions = {}) {
     this.commitDelay = opts.commitDelay ?? 90;
+    this.historyStack = new History<Project>({
+      limit: opts.historyLimit,
+      quietMs: opts.historyQuietMs,
+    });
     this.state = {
       doc: null,
       project: null,
@@ -157,6 +194,21 @@ export class Store {
     return () => this.projectSinks.delete(fn);
   }
 
+  /**
+   * Every project the history accepted — a new edit, or the state an undo/redo
+   * landed on. Not coalesced (autosave does its own debouncing) and not fired
+   * for view/selection changes, which is precisely the set of states worth
+   * writing to disk.
+   */
+  onCommit(fn: (project: Project) => void): () => void {
+    this.commitSinks.add(fn);
+    return () => this.commitSinks.delete(fn);
+  }
+
+  private notifyCommit(project: Project): void {
+    for (const fn of [...this.commitSinks]) fn(project);
+  }
+
   private emit(event: StoreEvent): void {
     for (const fn of [...this.listeners]) fn(this.state, event);
   }
@@ -192,23 +244,136 @@ export class Store {
       doc,
       selectedLayerId: doc?.layers[0]?.id ?? null,
     };
+    // Styles are keyed by per-document OCG ids: an undo stack from the previous
+    // PDF would restore styles onto ids that no longer exist.
+    this.historyStack.clear();
     this.emit('document');
+    this.emit('history');
   }
 
   /**
    * Replace the whole project (preset applied, JSON imported, engine restored).
-   * `silent` keeps it from bouncing straight back out to the renderer.
+   * `silent` keeps it from bouncing straight back out to the renderer;
+   * `history` says whether this becomes an undo step, the new base state, or
+   * nothing at all (undo/redo restoring a value the stack already holds).
    */
-  setProject(project: Project | null, opts: { silent?: boolean } = {}): void {
+  setProject(
+    project: Project | null,
+    opts: { silent?: boolean; history?: HistoryMode; label?: string } = {},
+  ): void {
     this.state = { ...this.state, project };
     if (project && this.state.selectedLayerId === null) {
       this.state.selectedLayerId = this.state.doc?.layers[0]?.id ?? null;
     }
     this.emit('project');
+    if (project) this.commit(project, opts.history ?? 'push', { label: opts.label ?? 'replace' });
     if (!opts.silent && project) {
       this.pending = true;
       this.flush();
     }
+  }
+
+  /* --- history -------------------------------------------------------- */
+
+  /**
+   * Feed one state to the undo stack and, when it stuck, to the commit sinks.
+   *
+   * A `'merge'` result — the middle of a slider drag — still notifies: the
+   * autosave wants the freshest value, it just debounces it away.
+   */
+  private commit(
+    project: Project,
+    mode: HistoryMode,
+    opts: { key?: string | null; label?: string; coalesce?: boolean } = {},
+  ): void {
+    if (mode === 'skip') return;
+    const before = this.historyStack.status();
+    if (mode === 'reset') {
+      this.historyStack.reset(project, opts.label ?? 'open');
+    } else if (this.historyStack.record(project, opts) === 'skip') {
+      return;
+    }
+    const after = this.historyStack.status();
+    if (
+      before.canUndo !== after.canUndo ||
+      before.canRedo !== after.canRedo ||
+      before.undoLabel !== after.undoLabel ||
+      before.redoLabel !== after.redoLabel
+    ) {
+      this.emit('history');
+    }
+    this.notifyCommit(project);
+  }
+
+  /** Undo/redo availability and the labels for the button tooltips. */
+  get history(): HistoryStatus {
+    return this.historyStack.status();
+  }
+
+  /**
+   * Make `project` the base state with nothing to undo — a document was just
+   * opened, or a saved session restored.
+   */
+  resetHistory(project: Project | null = this.state.project, label = 'open'): void {
+    if (!project) {
+      this.historyStack.clear();
+    } else {
+      this.historyStack.reset(project, label);
+    }
+    this.emit('history');
+  }
+
+  /**
+   * A pointer went down: hold the current coalescing group open for as long as
+   * the gesture lasts. Without this a drag whose `input` events happen to be
+   * spaced by a slow repaint would split into several undo steps — on a 48k-item
+   * plan a full-quality frame can easily outlast the 400 ms quiet window.
+   */
+  beginInteraction(): void {
+    this.historyStack.hold(true);
+  }
+
+  /**
+   * Close the open coalescing group, so the next edit starts a new undo step.
+   * The top bar calls this on window `pointerup`; controls that emit a final
+   * non-continuous change (every `<input type=range>` does) close it themselves.
+   */
+  sealHistory(): void {
+    this.historyStack.seal();
+  }
+
+  canUndo(): boolean {
+    return this.historyStack.status().canUndo;
+  }
+
+  canRedo(): boolean {
+    return this.historyStack.status().canRedo;
+  }
+
+  undo(): boolean {
+    return this.travel(this.historyStack.undo());
+  }
+
+  redo(): boolean {
+    return this.travel(this.historyStack.redo());
+  }
+
+  /**
+   * Install a state the history handed back. It goes straight out to the
+   * renderer (no coalescing — the user pressed a key and wants the frame) and
+   * to the commit sinks, so the autosave records where the undo landed.
+   */
+  private travel(project: Project | undefined): boolean {
+    if (!project) return false;
+    this.state = { ...this.state, project };
+    // `'project'` is enough: the layer list re-reads the paint order from it and
+    // rebuilds if an undo of a drag-reorder changed it.
+    this.emit('project');
+    this.emit('history');
+    this.pending = true;
+    this.flush();
+    this.notifyCommit(project);
+    return true;
   }
 
   /** Apply a deep patch to one layer's style. */
@@ -225,6 +390,13 @@ export class Store {
     };
     this.state = { ...this.state, project: next };
     this.emit('project');
+    this.commit(next, 'push', {
+      // Per layer *and* per control: dragging opacity on one layer then on
+      // another is two undo steps, not one merged blur.
+      key: coalesceKey(`style:${layerId}`, patch),
+      label: patchLabel(patch),
+      coalesce: opts.continuous === true,
+    });
     this.schedule(opts.continuous === true);
   }
 
@@ -237,6 +409,11 @@ export class Store {
     const next: Project = { ...project, background: mergeStyle(project.background, patch) };
     this.state = { ...this.state, project: next };
     this.emit('project');
+    this.commit(next, 'push', {
+      key: coalesceKey('background', patch),
+      label: `background ${patchLabel(patch)}`,
+      coalesce: opts.continuous === true,
+    });
     this.schedule(opts.continuous === true);
   }
 
@@ -246,6 +423,11 @@ export class Store {
     const next: Project = { ...project, post: mergeStyle(project.post, patch) };
     this.state = { ...this.state, project: next };
     this.emit('project');
+    this.commit(next, 'push', {
+      key: coalesceKey('post', patch),
+      label: patchLabel(patch),
+      coalesce: opts.continuous === true,
+    });
     this.schedule(opts.continuous === true);
   }
 
@@ -262,6 +444,7 @@ export class Store {
     const next: Project = { ...project, order: [...ids].reverse() };
     this.state = { ...this.state, project: next };
     this.emit('order');
+    this.commit(next, 'push', { key: null, label: 'reorder' });
     this.schedule(false);
   }
 
@@ -309,6 +492,8 @@ export class Store {
     this.timer = null;
     this.listeners.clear();
     this.projectSinks.clear();
+    this.commitSinks.clear();
+    this.historyStack.clear();
   }
 }
 
