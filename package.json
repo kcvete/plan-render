@@ -14,7 +14,8 @@
     "screenshot": "tsx scripts/screenshot.ts",
     "preview-assets": "tsx scripts/preview-assets.ts",
     "ui-preview": "tsx scripts/ui-preview.ts",
-    "test:engine": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/engine-test.ts"
+    "test:engine": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/engine-test.ts",
+    "test:pdf-export": "tsx scripts/copy-pdfjs-assets.ts && tsx scripts/pdf-export-check.ts"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
@@ -24,6 +25,7 @@
     "vite": "^6.2.0"
   },
   "dependencies": {
+    "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^5.4.149"
   },
   "imports": {

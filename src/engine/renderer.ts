@@ -125,6 +125,22 @@ export interface InteractiveRenderOptions extends RenderOptions {
    * caller can paint again. Never set for exports.
    */
   allowStaleTextures?: boolean;
+  /**
+   * Skip the paper/background pass so the layers land on transparency.
+   * Used by the layered-PDF export (`src/export/pdfExport.ts`), which needs one
+   * alpha raster per layer to stack as its own optional-content group.
+   */
+  transparent?: boolean;
+  /** Skip the page-wide grain + vignette overlay (same caller). */
+  skipOverlay?: boolean;
+}
+
+/** What a single `renderTileInto` call is allowed to paint. */
+export interface TilePaintFlags {
+  /** Leave the tile transparent instead of painting the paper. */
+  transparent?: boolean;
+  /** Skip the global grain + vignette overlay. */
+  skipOverlay?: boolean;
 }
 
 export interface Prepared {
@@ -175,6 +191,35 @@ function setPageTransform(ctx: Ctx2D, g: TileGeom): void {
 function layerBlend(style: LayerStyle): GlobalCompositeOperation {
   const blend = style.fill.blend !== 'normal' ? style.fill.blend : style.stroke.blend;
   return blendToComposite(blend);
+}
+
+/**
+ * A copy of `project` in which only `layerId` paints, at full opacity and in
+ * `normal` blend. Backs {@link PlanRenderer.renderLayerToCanvas}.
+ */
+export function soloProject(
+  project: Project,
+  layerId: string,
+  opts: { strokes?: boolean } = {},
+): Project {
+  const style = styleFor(project, layerId);
+  const solo: LayerStyle = {
+    ...style,
+    visible: true,
+    opacity: 1,
+    fill: { ...style.fill, blend: 'normal' },
+    stroke: {
+      ...style.stroke,
+      blend: 'normal',
+      enabled: opts.strokes === false ? false : style.stroke.enabled,
+    },
+  };
+  const styles: Record<string, LayerStyle> = {};
+  for (const [id, s] of Object.entries(project.styles)) {
+    styles[id] = id === layerId ? solo : { ...s, visible: false };
+  }
+  styles[layerId] = solo;
+  return { ...project, styles, order: [layerId] };
 }
 
 /* ------------------------------------------------------------------ */
@@ -260,10 +305,43 @@ export class PlanRenderer implements Renderer {
     return this.itemsByLayer.get(layerId) ?? [];
   }
 
-  async render(project: Project, options: RenderOptions): Promise<RenderResult> {
+  async render(project: Project, options: InteractiveRenderOptions): Promise<RenderResult> {
     const geom = this.outputSize(options);
     const target = options.target ?? createCanvas(geom.width, geom.height);
     return await this.renderTo(target, project, options);
+  }
+
+  /**
+   * Render **one layer alone** onto a transparent canvas.
+   *
+   * The layered-PDF export needs each layer as its own alpha raster so it can
+   * stack them as optional-content groups; this is the entry point for that.
+   * Everything but `layerId` is hidden, the paper and the page-wide
+   * grain/vignette overlay are skipped, and the layer's own `opacity` / `blend`
+   * are neutralised — the PDF re-applies those through an `ExtGState`, which
+   * keeps the raster composable against whatever ends up underneath it.
+   *
+   * Per-layer *effects* (feather, shadows, grain), textures and tree sprites
+   * are still baked in: they are exactly the parts a vector export cannot
+   * express.
+   *
+   * @param dpiOrOptions `dpi` on its own, or the usual {@link RenderOptions}
+   *        (`viewport` crops the raster to the layer's bounds).
+   */
+  async renderLayerToCanvas(
+    project: Project,
+    layerId: string,
+    dpiOrOptions: number | RenderOptions,
+    opts: { strokes?: boolean } = {},
+  ): Promise<RenderResult> {
+    const options: RenderOptions =
+      typeof dpiOrOptions === 'number' ? { dpi: dpiOrOptions } : dpiOrOptions;
+    return await this.renderTo(createCanvas(1, 1), soloProject(project, layerId, opts), {
+      ...options,
+      target: undefined,
+      transparent: true,
+      skipOverlay: true,
+    });
   }
 
   async renderTo(
@@ -289,6 +367,10 @@ export class PlanRenderer implements Renderer {
     const { width, height, scale, viewport } = this.outputSize(options);
     const preview = options.preview === true;
     const maxTile = Math.max(256, options.maxTile ?? DEFAULT_MAX_TILE);
+    const flags: TilePaintFlags = {
+      transparent: options.transparent === true,
+      skipOverlay: options.skipOverlay === true,
+    };
 
     const tPrep = now();
     const prepared = await this.prepare(project, scale, preview, options.allowStaleTextures === true);
@@ -313,6 +395,7 @@ export class PlanRenderer implements Renderer {
         },
         options.signal,
         true,
+        flags,
       );
       options.onProgress?.(1);
       if (this.lastProfile) this.lastProfile.prepareMs = prepareMs;
@@ -331,6 +414,7 @@ export class PlanRenderer implements Renderer {
         maxTile,
         signal: options.signal,
         onProgress: options.onProgress,
+        flags,
       });
     }
 
@@ -579,6 +663,7 @@ export class PlanRenderer implements Renderer {
     geom: TileGeom,
     signal?: AbortSignal,
     useCache = false,
+    flags: TilePaintFlags = {},
   ): void {
     const profile: RenderProfile = {
       prepareMs: 0,
@@ -605,14 +690,16 @@ export class PlanRenderer implements Renderer {
     };
 
     setPageTransform(ctx, geom);
-    paintBackground(
-      ctx,
-      project.background,
-      this.doc.pageSize,
-      prepared.background,
-      geom.width,
-      geom.height,
-    );
+    if (!flags.transparent) {
+      paintBackground(
+        ctx,
+        project.background,
+        this.doc.pageSize,
+        prepared.background,
+        geom.width,
+        geom.height,
+      );
+    }
     if (this.profileSync) flushCtx(ctx);
     profile.backgroundMs = now() - tStart;
 
@@ -683,7 +770,9 @@ export class PlanRenderer implements Renderer {
 
     const tOverlay = now();
     setPageTransform(ctx, geom);
-    paintGlobalOverlay(ctx, project.background, this.doc.pageSize, geom.scale);
+    if (!flags.skipOverlay) {
+      paintGlobalOverlay(ctx, project.background, this.doc.pageSize, geom.scale);
+    }
     resetCtx(ctx);
     if (this.profileSync) flushCtx(ctx);
     const tPost = now();
@@ -769,6 +858,7 @@ export class PlanRenderer implements Renderer {
       maxTile: number;
       signal?: AbortSignal;
       onProgress?: (fraction: number) => void;
+      flags?: TilePaintFlags;
     },
   ): Promise<void> {
     const padPx = Math.ceil(prepared.padPt * opts.scale);
@@ -796,6 +886,8 @@ export class PlanRenderer implements Renderer {
           height: ch,
         },
         opts.signal,
+        false,
+        opts.flags ?? {},
       );
       resetCtx(tctx);
       tctx.drawImage(canvas, tile.pad, tile.pad, tile.w, tile.h, tile.ox, tile.oy, tile.w, tile.h);
