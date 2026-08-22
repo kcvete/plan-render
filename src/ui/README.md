@@ -46,14 +46,6 @@ Optional: `setTextureThumbProvider()` (src/ui/textureThumbs.ts) swaps the built-
 approximate swatches in the texture dropdown for real previews rendered from
 `src/assets/textures.ts`.
 
-## Demo page
-
-`npm run dev` then open `/src/ui/demo.html` — loads the sample plan and paints a
-crude Canvas2D approximation (no textures/blur/shadows) so the shell is usable
-before `src/engine` lands. `npm run ui-preview` screenshots it to `out/ui.png`.
-`src/ui/demo.ts` is scaffolding; delete it once the engine is wired into
-`src/main.ts`.
-
 ## Presets
 
 Presets key on CAD **layer name**, not layer id; `applyPreset(doc, preset)` in

@@ -134,10 +134,13 @@ Not done, and why:
   remaining cold-frame work. Asset synthesis (the actual stall) is in a worker.
 - Post-grade readback cost on software GPUs — determinism-critical integer maths.
 
-Tooling: `scripts/perf.ts` (this methodology), `window.planRender.profile`,
+Tooling: `npm run perf` = `scripts/perf.ts` (this methodology),
+`npm run tune` (fast preset look-loop screenshots),
+`npm run rule-order-check` (does adding a sub-rule move unrelated pixels?),
+`window.planRender.profile`,
 `.profileSync`, `.clearCaches()`.
 
-## After the five-branch merge (2026-08-22)
+## After the five-branch merge, methodology fixed (2026-08-22)
 
 Same script and machine. Two methodology fixes went in with this measurement, so
 the numbers below are not comparable to a run of the *old* `scripts/perf.ts`:
@@ -299,7 +302,7 @@ strictly needs — memory, not quality, and the 512² cap still bounds it.
   now recovered a band at a time, which trades that time for a peak that is
   actually the ~320 MB the cap claims rather than ~670 MB.
 
-## After the five-branch merge (2026-08-22)
+## After the clip + annotations merge (2026-08-22)
 
 The clip + hatch, imported-assets, history and annotation branches merged onto
 the tuned baseline above, then the Moody preset re-tuned so the plate is cut to
