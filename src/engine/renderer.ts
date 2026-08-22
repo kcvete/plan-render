@@ -85,8 +85,16 @@ import { planTiles } from './tiles';
 export const DEFAULT_MAX_TILE = 8192;
 /** Upper bound on the effect margin, so a silly preset cannot explode tiling. */
 const MAX_PAD_PT = 512;
-/** Sprite variants generated per tree style. */
-const SPRITE_VARIANTS = 8;
+/**
+ * Sprite variants generated per tree style.
+ *
+ * `'forest'` mode scatters thousands of crowns into one stand, and eight
+ * variants repeat visibly at that count; fourteen is the point where the
+ * repetition stops reading as a pattern. Cost is bounded by
+ * `spriteSizeFor`'s 512² cap — 14 × (canopy + shadow) at 512² is 29 MB, inside
+ * the sprite cache budget in `src/assets/sprites.ts`.
+ */
+const SPRITE_VARIANTS = 14;
 /**
  * Byte budget for cached per-layer rasters (see {@link PlanRenderer.layerCache}).
  * 320 MB is eight 3360×2100 RGBA buffers — a Retina 1680×1050 window with the
@@ -541,7 +549,7 @@ export class PlanRenderer implements Renderer {
       const style = pass.style;
       if (!preview) pad = Math.max(pad, effectPaddingPt(style.effects));
       else pad = Math.max(pad, shadowReachPt(style.effects.dropShadow));
-      if (style.symbols.mode === 'trees') {
+      if (style.symbols.mode !== 'none') {
         const plan = this.symbolPlan(pass);
         const reach =
           plan.maxRadius * style.symbols.scale * (1 + style.symbols.scaleJitter) * 1.2 +
@@ -554,7 +562,7 @@ export class PlanRenderer implements Renderer {
 
   private symbolPlan(pass: LayerPass): SymbolPlan {
     const symbols = pass.style.symbols;
-    if (symbols.mode !== 'trees') return EMPTY_SYMBOL_PLAN;
+    if (symbols.mode === 'none') return EMPTY_SYMBOL_PLAN;
     const key = `${pass.key}|${pass.rulesKey}|${JSON.stringify(symbols)}`;
     let plan = this.symbolPlanCache.get(key);
     if (!plan) {
@@ -913,7 +921,9 @@ export class PlanRenderer implements Renderer {
       paintLayerBatches(ctx, built, style, { scale: geom.scale, fillPattern: pattern });
     }
 
-    if (prep.symbols.placements.length > 0 && prep.sprites.length > 0) {
+    // `floors` paints even with no sprites ready yet, so a forest layer never
+    // flashes the bare ground it replaced.
+    if (prep.symbols.placements.length > 0 || prep.symbols.floors.length > 0) {
       setPageTransform(ctx, geom);
       drawSymbols(ctx, prep.symbols, style.symbols, prep.sprites, { drawShadows: true });
     }

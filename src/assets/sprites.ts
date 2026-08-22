@@ -8,15 +8,29 @@
  *
  * How a canopy is built (all in one scalar height field, no canvas drawing):
  *
- *   1. scatter 5–11 overlapping **clumps** — soft domes whose radius is
- *      modulated by angular noise, so the silhouette is lumpy, not circular;
+ *   1. scatter 6–15 overlapping **clumps** — soft domes whose radius is
+ *      modulated by angular noise, so the silhouette is lumpy, not circular.
+ *      Many small clumps rather than a few big ones is what makes a deciduous
+ *      crown read as foliage instead of as a lobed flower;
  *   2. sum them into a height field `h`, remembering which clump owns each
  *      pixel so clumps can carry slightly different greens;
  *   3. threshold `h` against a high-frequency noise to get a **ragged alpha**
  *      edge, then feather the last pixel or two;
  *   4. shade: differentiate `h` into a normal and light it from the **NW**,
  *      add ambient occlusion in the gaps and a dark rim to the **SE**;
- *   5. blur the alpha into a separate, softer **shadow** blob.
+ *   5. build a separate **shadow**: a soft, slightly foreshortened ellipse,
+ *      *not* a blurred copy of the crown — a shadow that reproduces every lump
+ *      of its own silhouette reads as a second dark tree, not as ground shade.
+ *
+ * Every variant also gets a small seeded hue/saturation rotation of the whole
+ * green ramp, so a scattered stand is never one flat colour.
+ *
+ * Note where *size* variation does and does not come from: the engine scales
+ * each sprite so its reported `radius` lands on the tree's own radius, which
+ * normalises any size difference baked into the art away. Varying `radiusFrac`
+ * therefore changes how much of the bitmap the crown uses (its resolution), not
+ * how big the tree looks — visible size jitter is `SymbolStyle.scaleJitter`,
+ * plus the per-tree radius the `'forest'` scatter draws.
  *
  * Every random draw comes from the seeded `Rng`, so a `(set, seed, size,
  * count)` request always produces identical pixels.
@@ -28,7 +42,9 @@ import {
   blurField,
   createImage,
   hexToRgb,
+  hslToRgb,
   mixRgb,
+  rgbToHsl,
   toImageBitmap,
   type Rgb,
   type RgbaImage,
@@ -62,23 +78,37 @@ interface SpriteSetDef {
   speckle: number;
   /** Relief strength for the lighting pass. */
   relief: number;
+  /**
+   * Per-variant hue wander, in degrees. Every sprite in the set is rotated by a
+   * seeded amount inside ±this, so a stand of a thousand crowns is never one
+   * flat green — but the wander stays small enough that they still read as one
+   * species.
+   */
+  hueJitter: number;
+  /** Shadow ellipse foreshortening: 1 is a circle, <1 squashes it along y. */
+  shadowSquash: number;
 }
 
 const SETS: Record<Exclude<SpriteSetId, 'mixed'>, SpriteSetDef> = {
   broadleaf: {
     label: 'Broadleaf',
     description: 'Round deciduous crowns — oak, chestnut, lime.',
-    greens: ['#3d5729', '#4f6a3a', '#5f7d43', '#729350', '#87a862'],
-    radiusFrac: [0.78, 0.86],
-    clumps: [6, 11],
-    spread: 0.44,
-    clumpFrac: [0.42, 0.62],
-    lobes: [4, 8],
-    lobeDepth: 0.16,
-    peak: 0.35,
-    ragged: 0.55,
+    // Deliberately soft and round: the reference (samples/ref-final.png) is a
+    // photographic top-down orchard, so a crown is a pile of many small
+    // overlapping blobs with a shallow lobe wobble, not a few big lobed domes.
+    greens: ['#42592f', '#546f3d', '#67854b', '#7c9c5c', '#93b273'],
+    radiusFrac: [0.76, 0.88],
+    clumps: [9, 15],
+    spread: 0.42,
+    clumpFrac: [0.34, 0.5],
+    lobes: [3, 6],
+    lobeDepth: 0.09,
+    peak: 0.16,
+    ragged: 0.42,
     speckle: 0.3,
-    relief: 1,
+    relief: 0.85,
+    hueJitter: 9,
+    shadowSquash: 0.82,
   },
   conifer: {
     label: 'Conifer',
@@ -94,6 +124,8 @@ const SETS: Record<Exclude<SpriteSetId, 'mixed'>, SpriteSetDef> = {
     ragged: 0.75,
     speckle: 0.22,
     relief: 1.35,
+    hueJitter: 6,
+    shadowSquash: 0.78,
   },
   olive: {
     label: 'Olive',
@@ -101,37 +133,54 @@ const SETS: Record<Exclude<SpriteSetId, 'mixed'>, SpriteSetDef> = {
     // Warm-leaning grey-greens. A cooler set (more blue) reads as slate rather
     // than foliage once it sits on the sage ground — see samples/STYLE-NOTE.md,
     // which puts canopies in the #4f6a3a..#7a9a55 range.
-    greens: ['#55663d', '#657548', '#758457', '#899669', '#9daa7e'],
-    radiusFrac: [0.72, 0.82],
-    clumps: [7, 12],
-    spread: 0.48,
-    clumpFrac: [0.38, 0.56],
-    lobes: [5, 9],
-    lobeDepth: 0.2,
-    peak: 0.2,
-    ragged: 0.6,
+    greens: ['#4a5a33', '#5a6a3e', '#6a794c', '#7b895d', '#8d9a70'],
+    radiusFrac: [0.72, 0.84],
+    clumps: [9, 14],
+    spread: 0.46,
+    clumpFrac: [0.32, 0.48],
+    lobes: [4, 8],
+    lobeDepth: 0.13,
+    peak: 0.28,
+    ragged: 0.5,
     speckle: 0.2,
-    relief: 0.8,
+    relief: 0.75,
+    hueJitter: 10,
+    shadowSquash: 0.82,
   },
   shrub: {
     label: 'Shrub',
     description: 'Low bushes and hedge clumps — small and lumpy.',
     greens: ['#425e2c', '#547140', '#66854b', '#7d9c5c', '#94b071'],
-    radiusFrac: [0.64, 0.76],
-    clumps: [4, 8],
+    radiusFrac: [0.62, 0.78],
+    clumps: [6, 11],
     spread: 0.5,
-    clumpFrac: [0.4, 0.6],
-    lobes: [3, 7],
-    lobeDepth: 0.24,
-    peak: 0.12,
-    ragged: 0.7,
-    speckle: 0.34,
-    relief: 0.9,
+    clumpFrac: [0.32, 0.5],
+    lobes: [3, 6],
+    lobeDepth: 0.16,
+    peak: 0.14,
+    ragged: 0.58,
+    speckle: 0.32,
+    relief: 0.85,
+    hueJitter: 12,
+    shadowSquash: 0.85,
   },
 };
 
-/** The order `mixed` cycles through. */
-const MIXED_ORDER: Exclude<SpriteSetId, 'mixed'>[] = ['broadleaf', 'broadleaf', 'conifer', 'olive', 'shrub'];
+/**
+ * The order `mixed` cycles through.
+ *
+ * Deliberately **no conifer**: the spiky evergreen silhouette is wrong for the
+ * deciduous look the reference asks for, and one in five trees being a dark
+ * star was the single loudest artefact in the old render. `'conifer'` is still
+ * selectable on its own for plans that really are evergreen.
+ */
+const MIXED_ORDER: Exclude<SpriteSetId, 'mixed'>[] = [
+  'broadleaf',
+  'broadleaf',
+  'broadleaf',
+  'olive',
+  'shrub',
+];
 
 export const SPRITE_SET_IDS: readonly SpriteSetId[] = [
   'broadleaf',
@@ -313,7 +362,16 @@ function buildSprite(def: SpriteSetDef, size: number, seed: number): TreeSpriteD
     covered > 0 ? Math.min(Math.sqrt(maxD2), Math.sqrt(covered / Math.PI) * 1.12) : radius;
 
   /* --- 4. shading --------------------------------------------------- */
-  const greens: Rgb[] = def.greens.map(hexToRgb);
+  // Per-variant hue + saturation wander. Rotating the whole ramp (rather than
+  // each swatch independently) keeps the crown's internal light-to-dark
+  // relationship intact while making this tree a slightly different green from
+  // its neighbour — the thing that stops a scattered stand looking stamped.
+  const hueShift = (rng.next() * 2 - 1) * (def.hueJitter / 360);
+  const satShift = 1 + (rng.next() * 2 - 1) * 0.16;
+  const greens: Rgb[] = def.greens.map((hex) => {
+    const [h, s, l] = rgbToHsl(hexToRgb(hex));
+    return hslToRgb([(h + hueShift + 1) % 1, clamp(s * satShift, 0, 1), l]);
+  });
   const relief = def.relief * (size / 128) * 9;
   const lx = -0.6;
   const ly = -0.6;
@@ -357,9 +415,12 @@ function buildSprite(def: SpriteSetDef, size: number, seed: number): TreeSpriteD
           basis: 'value',
         }) - 0.5;
 
-      // Pick a green: clump tone + relief + speckle, then light it.
+      // Pick a green: clump tone + relief + speckle, then light it. The clump
+      // term carries most of the weight and the height term little, because
+      // leaning on height makes every crown a bright dome with a dark rim —
+      // a bauble. Patchy clump-to-clump colour is what reads as foliage.
       let t = clamp(
-        (tone[i] as number) * 0.35 + hn * 0.4 + lambert * 0.3 + speckle * def.speckle - 0.05,
+        (tone[i] as number) * 0.42 + hn * 0.26 + lambert * 0.32 + speckle * def.speckle - 0.06,
         0,
         1,
       );
@@ -376,8 +437,10 @@ function buildSprite(def: SpriteSetDef, size: number, seed: number): TreeSpriteD
 
       // Sun glint on the NW-facing tops, occlusion in the deep gaps.
       const glint = Math.pow(lambert, 3) * smoothstep(0.35, 0.9, hn);
-      c = mixRgb(c, [0.88, 0.93, 0.7], glint * 0.28);
-      c = mixRgb(c, [0.09, 0.13, 0.07], (1 - ao) * 0.5);
+      // Restrained: the reference canopies are matte foliage, and a strong
+      // specular reads as a plastic bauble at plan scale.
+      c = mixRgb(c, [0.88, 0.93, 0.7], glint * 0.14);
+      c = mixRgb(c, [0.09, 0.13, 0.07], (1 - ao) * 0.6);
 
       const k = i * 4;
       out[k] = c[0] * 255;
@@ -388,8 +451,21 @@ function buildSprite(def: SpriteSetDef, size: number, seed: number): TreeSpriteD
   }
 
   /* --- 5. shadow blob ----------------------------------------------- */
-  const shadowAlpha = Float32Array.from(alpha);
-  blurField(shadowAlpha, size, size, Math.max(2, Math.round(size * 0.045)), false, 3);
+  // A soft, slightly foreshortened *ellipse*, not a blurred copy of the crown.
+  // The engine offsets it along the sun vector, and a shadow that reproduces
+  // every lump of the silhouette it is cast by reads as a second, darker tree
+  // rather than as ground shade.
+  const shadowAlpha = new Float32Array(n);
+  const srx = effectiveRadius * 0.94;
+  const sry = srx * def.shadowSquash;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (x + 0.5 - half) / srx;
+      const dy = (y + 0.5 - half) / sry;
+      shadowAlpha[y * size + x] = smoothstep(1.02, 0.72, Math.hypot(dx, dy));
+    }
+  }
+  blurField(shadowAlpha, size, size, Math.max(2, Math.round(size * 0.055)), false, 3);
   const shadow = createImage(size, size);
   const sOut = shadow.data;
   const shadowColor: Rgb = [0.16, 0.19, 0.13];
@@ -398,7 +474,9 @@ function buildSprite(def: SpriteSetDef, size: number, seed: number): TreeSpriteD
     sOut[k] = shadowColor[0] * 255;
     sOut[k + 1] = shadowColor[1] * 255;
     sOut[k + 2] = shadowColor[2] * 255;
-    sOut[k + 3] = clamp((shadowAlpha[i] as number) * 1.15, 0, 1) * 0.62 * 255;
+    // Full strength here; `SymbolStyle.shadow.opacity` is the user-facing dial
+    // (the presets sit around 0.35).
+    sOut[k + 3] = clamp((shadowAlpha[i] as number) * 1.05, 0, 1) * 255;
   }
 
   return { canopy: img, shadow, radius: effectiveRadius, set: 'broadleaf' };

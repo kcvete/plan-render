@@ -80,6 +80,10 @@ export function defaultSymbols(): SymbolStyle {
     minRadius: 1,
     maxRadius: 200,
     colorFilter: null,
+    minCircularity: 0.9,
+    density: 1.5,
+    minArea: 250,
+    floorOpacity: 0.35,
   };
 }
 

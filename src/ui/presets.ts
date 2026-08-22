@@ -22,6 +22,17 @@
  * on top), while `skica hatchi` is painted with the ground texture so the leftover
  * discs melt into the ground instead of showing as hard green blobs.
  *
+ * Two facts about the plan's vegetation are not in CONTRACTS.md §8 and drive the
+ * `symbols` blocks below:
+ *
+ *   - `vegetacija` holds 292 true circles **and 798 hand-drawn crowns** at
+ *     circularity 0.6–0.8 (bbox 11–40 pt). Core flags circle-likeness at 0.9, so
+ *     those 798 are invisible unless `symbols.minCircularity` is lowered. They
+ *     are two thirds of the plan's individual trees.
+ *   - The perimeter tree **belts are not overlapping circles**: they are 17
+ *     merged `#436426` fill polygons on `skica hatchi`, 9.5k–98k pt² each. Only
+ *     `symbols.mode: 'forest'` turns those into canopy.
+ *
  * The visual target is `samples/STYLE-NOTE.md` / `samples/ref-final.png`: a
  * *light* sage-on-white presentation render. The preset is still named `moody`
  * because the screenshot harness and the existing wiring reference that id.
@@ -82,19 +93,27 @@ export const moody: Preset = {
     // One CAD layer, four materials (CONTRACTS §8): 43,642 pink hatch strokes,
     // the pale-green area fills, the two darker greens that are the *filled*
     // tree discs, and — in plans that put them here — blue water. Each gets its
-    // own pass so textures and effects apply per material instead of per layer.
-    // The base pass is left holding only the six images.
+    // own pass so textures, effects and symbols apply per material instead of
+    // per layer. The base pass is left holding only the six images.
+    //
+    // The layer also carries the 17 merged `#436426` tree-belt polygons
+    // (9.5k–98k pt² each) — the perimeter forest. Painted as flat fills they are
+    // the translucent bands the reference replaces with canopy, so that colour
+    // gets its own rule with `symbols.mode: 'forest'`, which skips the belts and
+    // scatters crowns through them instead. That pass composites `normal`, not
+    // `multiply`: a pass blends as a whole, so a multiplying pass would make
+    // every canopy on it translucent.
     'skica hatchi': {
       opacity: 1,
       fill: {
         mode: 'texture',
         textureId: 'meadow',
-        color: '#a8b78d',
-        tint: 0.45,
+        color: '#9fb083',
+        tint: 0.5,
         scale: 1.1,
         rotation: 24,
-        opacity: 0.9,
-        blend: 'multiply',
+        opacity: 0.55,
+        blend: 'normal',
       },
       effects: { feather: 0, grain: 0 },
       stroke: { enabled: false },
@@ -148,11 +167,61 @@ export const moody: Preset = {
           },
         },
         {
+          id: 'sh-forest',
+          name: 'Tree belts (dark green)',
+          // The 17 merged `#436426` polygons are the perimeter forest; the 78
+          // exact-radius discs sharing the colour fall under `minArea` and stay
+          // fills (their sprite is planted from `vegetacija`).
+          match: { kind: 'fill', fillColor: ['#436426'] },
+          style: {
+            fill: {
+              mode: 'texture',
+              textureId: 'sage',
+              color: '#7c8f63',
+              tint: 0.7,
+              scale: 1.5,
+              opacity: 0.75,
+              // Not `multiply`: the pass blends as a whole and would make the
+              // canopies it carries translucent.
+              blend: 'normal',
+            },
+            effects: { feather: 2.5, grain: 0.04, grainScale: 1.4 },
+            symbols: {
+              mode: 'forest',
+              spriteSet: 'mixed',
+              scale: 1,
+              scaleJitter: 0.3,
+              rotationJitter: 1,
+              positionJitter: 0.07,
+              seed: 90731,
+              // In `forest` mode these two are the canopy size range, not a filter.
+              minRadius: 9,
+              maxRadius: 22,
+              // Above the largest stray sliver and the 25.3 pt discs, below the
+              // smallest real belt (9,500 pt²).
+              minArea: 4000,
+              // Well above 1: a belt is a closed canopy, so the crowns have to
+              // overlap into a mass rather than sit apart like an orchard.
+              density: 2,
+              floorOpacity: 0.42,
+              colorFilter: ['#436426'],
+              shadow: {
+                enabled: true,
+                blur: 6,
+                offsetX: 4,
+                offsetY: 5,
+                color: '#2f3a24',
+                opacity: 0.35,
+              },
+            },
+          },
+        },
+        {
           id: 'sh-sage',
           name: 'Green areas & tree discs',
-          // The two greens are 0.18 apart, well outside the default tolerance,
-          // so listing both is deliberate: they get one shared material.
-          match: { kind: 'fill', fillColor: ['#6da33e', '#436426'] },
+          // `#436426` is claimed by `sh-forest` above; what is left here is
+          // the pale-green area fill and the small filled tree discs.
+          match: { kind: 'fill', fillColor: ['#6da33e'] },
           style: {
             fill: {
               mode: 'texture',
@@ -416,41 +485,54 @@ export const moody: Preset = {
       },
     },
 
-    // Trees. The 292 stroked circles here become sprites; the layer's own
-    // strokes stay off so no ring survives underneath.
+    // Individual trees. 292 of the outlines here are true circles; another 798
+    // are hand-drawn crowns at circularity 0.6–0.8, which the core's 0.9 flag
+    // misses — `minCircularity` picks those up too, and without it two thirds
+    // of the plan's trees simply never render. The layer's own strokes stay off
+    // so no ring survives underneath.
     'vegetacija': {
       stroke: { enabled: false },
       fill: { mode: 'none' },
       symbols: {
         mode: 'trees',
         spriteSet: 'mixed',
-        scale: 1.26,
+        scale: 1.2,
         scaleJitter: 0.3,
         rotationJitter: 1,
         positionJitter: 0.08,
         seed: 20240521,
         minRadius: 2.5,
         maxRadius: 40,
+        minCircularity: 0.58,
         colorFilter: ['#436426', '#6da33e'],
         shadow: {
           enabled: true,
-          blur: 9,
-          offsetX: 5,
-          offsetY: 7,
+          blur: 7,
+          offsetX: 4,
+          offsetY: 6,
           color: '#2f3a24',
-          opacity: 0.34,
+          opacity: 0.35,
         },
       },
     },
   },
   // Back to front.
+  // Back to front.
+  //
+  // `skica hatchi` used to sit second, straight on top of the ground — fine
+  // while it was only area fills, wrong once it carries the forest canopies:
+  // the tan field hatch on `skica` and the contour lines on `plastnice1m` were
+  // painting *over* every crown and washing the belts out to a pale band. It
+  // now sits above both, which costs nothing (what is left of its own fill is
+  // 292 small tree discs, all of them under a sprite anyway) and puts the
+  // canopy where canopy belongs: on top.
   order: [
     'območje',
-    'skica hatchi',
     'skica',
     'suhozidi_kartirani',
     'plastnice1m',
     'Ceste_obm_Buffer',
+    'skica hatchi',
     'vodotoki',
     'suhozidi',
     'KN_SLO_STAVBE__ExportFeature',
@@ -485,9 +567,25 @@ export const night: Preset = {
       },
     },
     'skica hatchi': {
-      opacity: 0.8,
+      opacity: 0.85,
       fill: { mode: 'texture', textureId: 'canopy', color: '#2d3d26', tint: 0.5, scale: 1.2, blend: 'multiply' },
       effects: { grain: 0.06, grainScale: 1.5 },
+      symbols: {
+        mode: 'forest',
+        spriteSet: 'mixed',
+        scale: 1,
+        scaleJitter: 0.3,
+        rotationJitter: 1,
+        positionJitter: 0.07,
+        seed: 90731,
+        minRadius: 6.5,
+        maxRadius: 15,
+        minArea: 4000,
+        density: 1.5,
+        floorOpacity: 0.55,
+        colorFilter: ['#436426'],
+        shadow: { enabled: true, blur: 8, offsetX: 3, offsetY: 5, color: '#0b120a', opacity: 0.45 },
+      },
     },
     'skica': {
       opacity: 0.4,
@@ -524,8 +622,9 @@ export const night: Preset = {
         seed: 20240521,
         minRadius: 2.5,
         maxRadius: 40,
+        minCircularity: 0.58,
         colorFilter: ['#436426', '#6da33e'],
-        shadow: { enabled: true, blur: 12, offsetX: 4, offsetY: 6, color: '#000000', opacity: 0.5 },
+        shadow: { enabled: true, blur: 10, offsetX: 3, offsetY: 5, color: '#000000', opacity: 0.4 },
       },
     },
   },
@@ -674,8 +773,9 @@ export const paper: Preset = {
         seed: 7,
         minRadius: 2.5,
         maxRadius: 40,
+        minCircularity: 0.58,
         colorFilter: ['#436426', '#6da33e'],
-        shadow: { enabled: true, blur: 4, offsetX: 2, offsetY: 3, color: '#6b6252', opacity: 0.25 },
+        shadow: { enabled: true, blur: 4, offsetX: 2, offsetY: 3, color: '#6b6252', opacity: 0.2 },
       },
     },
   },
@@ -743,6 +843,7 @@ export const flat: Preset = {
         seed: 42,
         minRadius: 2.5,
         maxRadius: 40,
+        minCircularity: 0.58,
         colorFilter: ['#436426', '#6da33e'],
         shadow: { enabled: false },
       },
