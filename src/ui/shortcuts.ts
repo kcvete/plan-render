@@ -16,7 +16,8 @@
  *   ⇧[ ⇧]       move the selected layer down / up in paint order
  *   H / ⇧H      toggle visibility · solo (press again to restore)
  *   1 … 9       apply the nth preset, in menu order
- *   Tab         switch the Layer / Page inspector tab
+ *   Tab         switch the Layer / Page inspector tab, when focus is not
+ *               parked on a control (otherwise Tab moves focus, as it must)
  *   A           the text-label tool (again to leave it)
  *   E           export a PNG at the current DPI
  *   0 / F       fit the page
@@ -58,7 +59,7 @@ function cheatsheet(presetKeys: number): readonly (readonly [string, string])[] 
     ['H', 'Toggle the selected layer'],
     ['⇧H', 'Solo the selected layer (again to restore)'],
     [presetKeys > 1 ? `1 – ${presetKeys}` : '1', 'Apply the nth preset'],
-    ['Tab', 'Switch the Layer / Page tab'],
+    ['Tab', 'Switch the Layer / Page tab (when focus is not on a control)'],
     ['A', 'Text-label tool — click the plan to place one'],
     ['E', 'Export a PNG at the current DPI'],
     ['0  F', 'Fit the page'],
@@ -217,6 +218,25 @@ export function installShortcuts(store: Store, panelApi: ShortcutPanelApi): () =
     return /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName);
   }
 
+  const FOCUSABLE =
+    'a[href], button, input, select, textarea, [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+
+  /**
+   * Is focus sitting on something the user tabbed to?
+   *
+   * Tab must only be claimed when the answer is no. `isFormControl` above is
+   * not enough on its own: it exempts INPUT/SELECT/TEXTAREA but not BUTTON, and
+   * this app has ~70 buttons. Claiming Tab from a focused button made the app a
+   * keyboard trap -- focus could never move again, and there was no way out of
+   * the app at all.
+   */
+  function focusIsParked(): boolean {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return false;
+    if (active === document.body || active === document.documentElement) return false;
+    return active.matches(FOCUSABLE);
+  }
+
   const off = on(window, 'keydown', ((ev: KeyboardEvent) => {
     if (ev.defaultPrevented) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -255,6 +275,9 @@ export function installShortcuts(store: Store, panelApi: ShortcutPanelApi): () =
     }
 
     if (key === 'Tab') {
+      // Only when focus is not parked on something tabbable -- otherwise Tab
+      // has to keep doing what Tab does everywhere else.
+      if (focusIsParked()) return;
       ev.preventDefault();
       store.setTab(store.get().tab === 'layer' ? 'page' : 'layer');
       return;
