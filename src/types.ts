@@ -258,20 +258,83 @@ export type TextureId =
   | 'canopy'
   | 'moody-green';
 
+/**
+ * Built-in vector hatch families (see src/assets/patterns.ts).
+ *
+ * `ansi31` / `ansi37` are the two CAD hatches everyone recognises — 45° lines
+ * and 45°/135° cross-hatch — offered as their own ids so a preset can name them
+ * without spelling out angles.
+ */
+export type HatchPatternId =
+  | 'lines'
+  | 'crosshatch'
+  | 'dots'
+  | 'grid'
+  | 'brick'
+  | 'ansi31'
+  | 'ansi37';
+
+/**
+ * A procedural vector hatch, drawn as a repeating tile anchored to **page
+ * coordinates** (exactly like a texture fill), so it neither swims when the view
+ * zooms nor changes density between the preview and a 200 dpi export.
+ *
+ * Everything is in page pt. The ink colour is {@link FillStyle.color}, the
+ * overall alpha is {@link FillStyle.opacity} and the composite is
+ * {@link FillStyle.blend} — a pattern reuses the fill's own knobs rather than
+ * duplicating them, and {@link FillStyle.scale} multiplies {@link spacing} the
+ * same way it scales a texture tile.
+ */
+export interface PatternStyle {
+  id: HatchPatternId;
+  /** Distance between hatch lines / lattice pitch, page pt. */
+  spacing: number;
+  /** Line weight, or dot radius for `'dots'`, page pt. */
+  weight: number;
+  /** Angle of the primary line set, degrees. Added to {@link FillStyle.rotation}. */
+  angle: number;
+  /**
+   * Draw a second, crossing line set (`'lines'` only — `'crosshatch'`,
+   * `'grid'` and `'ansi37'` are already crossed).
+   */
+  cross: boolean;
+  /** Angle of the second set, degrees, *relative* to {@link angle}. */
+  crossAngle: number;
+  /** Ink for the second set. `null` reuses {@link FillStyle.color}. */
+  crossColor: string | null;
+  /** Solid wash painted behind the hatch. `null` = transparent. */
+  background: string | null;
+  /** 0..1 alpha of {@link background}. */
+  backgroundOpacity: number;
+}
+
 export interface FillStyle {
-  mode: 'none' | 'color' | 'texture';
-  /** `#rrggbb`. Used when `mode==='color'`, and tints the texture otherwise. */
+  /**
+   * `'none'` keeps the PDF's own paint; `'color'` is a flat fill; `'texture'` is
+   * a procedural bitmap tile; `'pattern'` is a procedural **vector hatch**
+   * (see {@link PatternStyle}).
+   */
+  mode: 'none' | 'color' | 'texture' | 'pattern';
+  /**
+   * `#rrggbb`. The flat fill when `mode==='color'`, the tint over a texture, and
+   * the ink colour of a `'pattern'` hatch.
+   */
   color: string;
   textureId: TextureId;
-  /** Texture tile scale multiplier (1 = native tile size). */
+  /** Texture tile scale multiplier (1 = native tile size); also scales hatch spacing. */
   scale: number;
-  /** Texture rotation, degrees. */
+  /** Texture rotation, degrees; added to the hatch angle for `'pattern'`. */
   rotation: number;
   /** 0..1. */
   opacity: number;
   blend: BlendMode;
   /** 0..1 strength of `color` tinting applied over a texture. */
   tint: number;
+  /**
+   * Additive: the hatch definition used when `mode === 'pattern'`.
+   * Unset reads as `defaultPattern()` (src/core/project.ts).
+   */
+  pattern?: PatternStyle;
 }
 
 export interface StrokeStyle {
@@ -547,6 +610,57 @@ export interface BackgroundStyle {
   seed: number;
 }
 
+/**
+ * Which passes a {@link ClipStyle} masks.
+ *
+ * * `'fills'` (the default) — only passes that lay down an area: a styled fill
+ *   (`fill.mode !== 'none'`), a source fill the style left alone, or a symbol
+ *   scatter. This is the "ground textures, forest scatter, hatches" set, and it
+ *   is why pure linework layers stay whole unless the user says otherwise.
+ * * `'all'` — every pass, linework included.
+ * * a list — explicit targets, matched against a layer id, a layer *name*
+ *   (case-insensitive), or `name#ruleId` / `id#ruleId` for a single sub-rule.
+ */
+export type ClipTargets = 'all' | 'fills' | string[];
+
+/**
+ * Clip the render to a site boundary.
+ *
+ * The chosen layer's closed paths are rasterised once per output geometry into a
+ * mask, and that mask is applied to the composite of every pass
+ * {@link affectsLayers} selects — so a ground texture, a forest scatter or a
+ * hatch stops dead at the property line instead of bleeding across the sheet.
+ *
+ * The boundary is read with {@link FillOverride} semantics, because a CAD site
+ * boundary is routinely a single *stroke-only* closed polyline (the sample's
+ * `območje` is exactly one such path). {@link fillOverride} names which reading
+ * to use; the engine widens it automatically if the strict one yields no area.
+ */
+export interface ClipStyle {
+  enabled: boolean;
+  /** OCG id of the boundary layer. Preferred when it resolves against the doc. */
+  layerId?: string;
+  /** CAD layer name — how a preset names the boundary, and the import fallback. */
+  layerName?: string;
+  /** Restrict the boundary to one sub-rule's items. */
+  ruleId?: string;
+  /** `'inside'` keeps what the boundary encloses; `'outside'` keeps the rest. */
+  mode: 'inside' | 'outside';
+  /** Soft edge on the mask, page pt. 0 = a hard cut. */
+  feather: number;
+  /** Which passes the mask applies to. See {@link ClipTargets}. */
+  affectsLayers: ClipTargets;
+  /** How the boundary's own paths are closed. Unset reads as `'closed'`. */
+  fillOverride?: FillOverride;
+  /**
+   * A soft drop shadow cast by the *mask* — the site plate floating over the
+   * paper. It is painted once, under every layer, which is what a per-layer
+   * `dropShadow` on the boundary cannot do (that one is clipped away by its own
+   * mask, and it never covered the layers stacked above it anyway).
+   */
+  shadow: ShadowStyle;
+}
+
 export interface Project {
   /** Schema version for preset import/export. */
   version: 1;
@@ -567,6 +681,11 @@ export interface Project {
    * file simply has no names to match on.
    */
   layerNames?: Record<string, string>;
+  /**
+   * Additive: clip the render to a site boundary. Unset / `enabled: false`
+   * renders the whole sheet. See {@link ClipStyle}.
+   */
+  clip?: ClipStyle;
 }
 
 export interface PostStyle {

@@ -713,9 +713,19 @@ interface LayerPlan {
  */
 export async function exportDxf(
   doc: PlanDocument,
-  project: Project,
+  sourceProject: Project,
   opts: DxfExportOptions = {},
 ): Promise<DxfExportResult> {
+  // A DXF is CAD interchange, not a picture: the receiving draughtsman wants the
+  // drawing whole, and `Project.clip` is a presentation choice — it cuts the
+  // *composite*, which a vector entity cannot carry anyway. Dropping it here
+  // rather than at the call site keeps the layer rasters below (which do go
+  // through the engine, and would otherwise come back masked) consistent with
+  // the vector geometry beside them. The UI says so on the Export DXF button.
+  const project: Project =
+    sourceProject.clip?.enabled === true
+      ? { ...sourceProject, clip: { ...sourceProject.clip, enabled: false } }
+      : sourceProject;
   const scaleDenominator = opts.scaleDenominator ?? 1;
   const units: DxfUnits = opts.units ?? 'mm';
   const tolerance = opts.flattenTolerance ?? DEFAULT_TOLERANCE;

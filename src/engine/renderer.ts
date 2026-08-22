@@ -33,14 +33,18 @@
 
 import { LruCache } from '../core/lru';
 import {
+  clipTargetsPass,
   firstMatchingRule,
   layerRules,
   paintOrder,
   patchRuleStyle,
+  resolveClipLayer,
   resolveFillOverride,
+  resolvePattern,
   ruleLayerStyle,
   styleFor,
 } from '../core/project';
+import { type HatchTile, hatchTiles } from '../assets/patterns';
 import type {
   CreateRenderer,
   DeepPartial,
@@ -77,9 +81,19 @@ import {
   throwIfAborted,
   yieldToEventLoop,
 } from './canvas';
+import {
+  type ClipSource,
+  buildClipSource,
+  clipMaskKey,
+  clipPaddingPt,
+  paintSiteShadow,
+  rasterizeClipMask,
+} from './clip';
+import { rgba } from './color';
 import { blendToComposite } from './composite';
 import { type EffectContext, applyEffects, effectPaddingPt, hasEffects, shadowReachPt } from './effects';
 import {
+  type FillPaintStep,
   type LayerBatches,
   buildLayerBatches,
   computeClosedFlags,
@@ -120,6 +134,15 @@ const LAYER_CACHE_BYTES = 320 * 1024 * 1024;
 const TINT_CACHE_BYTES = 64 * 1024 * 1024;
 /** …and a key cap, since at preview resolutions a tile is only ~16 KB. */
 const TINT_CACHE_ENTRIES = 24;
+/**
+ * Rasterised hatch tiles. Tiny (a few hundred px square at most, capped by
+ * {@link MAX_HATCH_TILE_PX}), but one per `(geometry, colour, resolution)` and a
+ * spacing slider mints a new key per step, so the cache is bounded by count.
+ */
+const HATCH_TILE_ENTRIES = 48;
+/** Device-pixel bounds on one hatch tile edge. */
+const MIN_HATCH_TILE_PX = 3;
+const MAX_HATCH_TILE_PX = 1024;
 /** Symbol plans are cheap but per-`(layer, symbol style)`; a seed drag adds one each. */
 const SYMBOL_PLAN_ENTRIES = 16;
 /**
@@ -230,6 +253,14 @@ export interface LayerPrep {
   sprites: readonly TreeSprite[];
   /** Stable per-pass seed for grain. */
   seed: number;
+  /**
+   * This pass's composite is masked by {@link Prepared.clip}.
+   *
+   * Decided once per frame from `project.clip.affectsLayers`. A clipped pass is
+   * always buffered — the mask is `destination-in`'d onto the finished raster,
+   * which is the only way a feathered cut can also carry the pass's own effects.
+   */
+  clipped: boolean;
 }
 
 /** Engine-only extras accepted by {@link PlanRenderer.renderTo} on top of the contract options. */
@@ -270,6 +301,11 @@ export interface Prepared {
   preview: boolean;
   /** Effect margin in page pt. */
   padPt: number;
+  /**
+   * The resolved site boundary, or `null` when the project has no clip (or its
+   * boundary layer is not in this document). Carries the site shadow too.
+   */
+  clip: ClipSource | null;
 }
 
 /** Wall-clock breakdown of the most recent `renderTileInto`, for profiling. */
@@ -718,6 +754,16 @@ export class PlanRenderer implements Renderer {
    * every style edit and is rebuilt only when the rule split changes.
    */
   private readonly geometryWork = new Map<string, { key: string; words: number; texts: number }>();
+  /**
+   * The clip mask for the tile currently being painted. One entry, not a map:
+   * the mask is per output geometry and every clipped pass in a frame shares it,
+   * so a second entry could only ever be the *previous* tile's.
+   */
+  private clipMaskEntry: { key: string; canvas: AnyCanvas } | null = null;
+  /** Memo of {@link buildClipSource} — it walks all 48k items to find the boundary. */
+  private clipMemo: { key: string; source: ClipSource | null } | null = null;
+  /** `tileKey|WxH` → rasterised hatch tile. See {@link HATCH_TILE_ENTRIES}. */
+  private readonly hatchCache = new LruCache<AnyCanvas>({ maxCost: HATCH_TILE_ENTRIES });
   /** Set to `false` to disable the per-layer raster cache (tests, low memory). */
   layerCache = true;
   /**
@@ -898,6 +944,9 @@ export class PlanRenderer implements Renderer {
     this.rasterCache.clear();
     this.rasterCacheBytes = 0;
     this.geometryWork.clear();
+    this.clipMaskEntry = null;
+    this.clipMemo = null;
+    this.hatchCache.clear();
   }
 
   /** Drop cached per-layer rasters and geometry batches (e.g. on memory pressure). */
@@ -909,6 +958,9 @@ export class PlanRenderer implements Renderer {
     this.splitCache.clear();
     this.passMemo = null;
     this.geometryWork.clear();
+    if (this.clipMaskEntry) this.pool.release(this.clipMaskEntry.canvas);
+    this.clipMaskEntry = null;
+    this.clipMemo = null;
   }
 
   /* ---------------- internals ---------------- */
@@ -1028,7 +1080,32 @@ export class PlanRenderer implements Renderer {
         pad = Math.max(pad, reach);
       }
     }
+    // The feathered cut and the site shadow both reach past the boundary, and
+    // both are cut per tile — without this margin a tiled export shows the
+    // shadow restarting at every seam.
+    const clip = this.clipSourceFor(project);
+    if (clip) pad = Math.max(pad, clipPaddingPt(clip));
     return Math.min(MAX_PAD_PT, pad);
+  }
+
+  /**
+   * The resolved site boundary for a project, memoised.
+   *
+   * `buildClipSource` scans all 48k document items and re-reads the boundary's
+   * closure, and both `paddingPt` and `prepare` ask for it every frame — while
+   * the answer only changes when the clip config or the boundary layer's
+   * `fillOverride` does.
+   */
+  clipSourceFor(project: Project): ClipSource | null {
+    const clip = project.clip;
+    const layer = clip && clip.enabled ? resolveClipLayer(this.doc, clip) : null;
+    const key = `${JSON.stringify(clip ?? null)}|${
+      layer ? (styleFor(project, layer.id).fillOverride ?? '') : ''
+    }`;
+    if (this.clipMemo && this.clipMemo.key === key) return this.clipMemo.source;
+    const source = buildClipSource(this.doc, project);
+    this.clipMemo = { key, source };
+    return source;
   }
 
   private symbolPlan(pass: LayerPass): SymbolPlan {
@@ -1057,6 +1134,8 @@ export class PlanRenderer implements Renderer {
   ): Promise<Prepared> {
     const layers: LayerPrep[] = [];
     const exactPending: Promise<unknown>[] = [];
+    const clip = this.clipSourceFor(project);
+    const clipConfig = clip ? (project.clip ?? null) : null;
     for (const pass of this.passesFor(project)) {
       const style = pass.style;
       const items = pass.items;
@@ -1115,6 +1194,15 @@ export class PlanRenderer implements Renderer {
         symbols: plan,
         sprites,
         seed: hashString(pass.key),
+        clipped:
+          clipConfig !== null &&
+          clipTargetsPass(clipConfig, {
+            layerId: pass.layerId,
+            layerName: this.doc.layerById.get(pass.layerId)?.name ?? '',
+            ruleId: pass.ruleId,
+            style,
+            items,
+          }),
       });
     }
 
@@ -1145,6 +1233,7 @@ export class PlanRenderer implements Renderer {
       preview,
       padPt: this.paddingPt(project, preview),
       stale,
+      clip,
     };
   }
 
@@ -1252,13 +1341,31 @@ export class PlanRenderer implements Renderer {
         geom.height,
       );
     }
+    // The site shadow sits between the paper and the first layer: it is cast by
+    // the *mask*, so it has to be down before anything the mask clips. The
+    // layered-PDF export renders each layer transparently and would otherwise
+    // stamp a copy of it under every one — it picks the shadow up from the
+    // background raster instead, which is a full opaque render.
+    if (prepared.clip?.shadow && !flags.transparent) {
+      paintSiteShadow(ctx, prepared.clip, geom, { pool: this.pool, blur: this.blur });
+    }
     if (this.profileSync) flushCtx(ctx);
     profile.backgroundMs = now() - tStart;
+
+    // One mask per tile, shared by every clipped pass. Built lazily: a project
+    // may carry a clip that targets nothing currently visible.
+    let clipMask: AnyCanvas | null = null;
+    const maskFor = (): AnyCanvas | null => {
+      if (!prepared.clip) return null;
+      clipMask ??= this.clipMaskFor(prepared.clip, geom);
+      return clipMask;
+    };
 
     for (const prep of prepared.layers) {
       throwIfAborted(signal);
       const style = prep.style;
-      const buffered = hasEffects(style.effects, prepared.preview) || style.opacity < 1;
+      const clipped = prep.clipped && prepared.clip !== null;
+      const buffered = clipped || hasEffects(style.effects, prepared.preview) || style.opacity < 1;
       const entry = { layerId: prep.key, buffered, paintMs: 0, effectsMs: 0, compositeMs: 0 };
       profile.layers.push(entry);
       const t0 = now();
@@ -1269,7 +1376,11 @@ export class PlanRenderer implements Renderer {
       const cacheKey =
         `${prep.key}|${prep.rulesKey}|${JSON.stringify(style)}|${geom.scale}|${geom.width}x${geom.height}|` +
         `${geom.viewportX},${geom.viewportY}|${geom.originX},${geom.originY}|${prepared.preview ? 1 : 0}|` +
-        `${prep.texture ? prep.texture.width : 0}|${prep.sprites[0] ? prep.sprites[0].canopy.width : 0}`;
+        `${prep.texture ? prep.texture.width : 0}|${prep.sprites[0] ? prep.sprites[0].canopy.width : 0}|` +
+        // The mask is baked into the stored raster, so its shape is part of the
+        // key — otherwise moving the boundary would leave every layer clipped to
+        // where it used to be.
+        `${clipped && prepared.clip ? prepared.clip.key : ''}`;
       const caching = useCache && this.layerCache;
 
       if (!buffered) {
@@ -1358,6 +1469,18 @@ export class PlanRenderer implements Renderer {
         entry.paintMs = t1 - t0;
 
         composited = applyEffects(buffer, style.effects, effectCtx, prep.seed);
+        // After the effects, not before: a drop shadow or a feather is part of
+        // this pass's silhouette and has to stop at the boundary too.
+        if (clipped) {
+          const mask = maskFor();
+          if (mask) {
+            const cctx = get2d(composited);
+            resetCtx(cctx);
+            cctx.globalCompositeOperation = 'destination-in';
+            cctx.drawImage(mask, 0, 0);
+            resetCtx(cctx);
+          }
+        }
         if (this.profileSync) flushCtx(get2d(composited));
         t2 = now();
         entry.effectsMs = t2 - t1;
@@ -1444,6 +1567,87 @@ export class PlanRenderer implements Renderer {
     this.rasterCacheBytes += bytes;
   }
 
+  /**
+   * The clip mask cut for one tile geometry.
+   *
+   * A single slot rather than a map: every clipped pass in a frame wants the
+   * same mask, and the moment the geometry changes (next export tile, a pan, a
+   * zoom) the old one is dead. The canvas is a pool loan held across frames, so
+   * it is released here rather than by the caller.
+   */
+  private clipMaskFor(source: ClipSource, geom: TileGeom): AnyCanvas {
+    const key = clipMaskKey(source, geom);
+    const held = this.clipMaskEntry;
+    if (held && held.key === key) return held.canvas;
+    if (held) this.pool.release(held.canvas);
+    const canvas = rasterizeClipMask(source, geom, { pool: this.pool, blur: this.blur });
+    this.clipMaskEntry = { key, canvas };
+    return canvas;
+  }
+
+  /**
+   * The paint steps for a `fill.mode: 'pattern'` hatch: an optional solid wash,
+   * then one page-anchored `CanvasPattern` per line family.
+   *
+   * Two patterns rather than one two-family tile on purpose — see the header of
+   * `src/assets/patterns.ts`. The pattern matrix carries the angle, which is
+   * what keeps an arbitrary hatch angle seamless *and* pinned to page
+   * coordinates, so it neither swims under a zoom nor re-phases across an export
+   * tile boundary.
+   */
+  private hatchPaint(ctx: Ctx2D, style: LayerStyle, scale: number): FillPaintStep[] {
+    const pattern = resolvePattern(style.fill);
+    const steps: FillPaintStep[] = [];
+    if (pattern.background && pattern.backgroundOpacity > 0) {
+      steps.push({
+        paint: rgba(pattern.background, 1),
+        alpha: Math.min(1, pattern.backgroundOpacity),
+      });
+    }
+    for (const tile of hatchTiles(pattern, style.fill.color, style.fill.scale, style.fill.rotation)) {
+      const paint = this.hatchPattern(ctx, tile, scale);
+      if (paint) steps.push({ paint, alpha: 1 });
+    }
+    return steps;
+  }
+
+  /** One hatch tile, rasterised at the output resolution and cached. */
+  private hatchPattern(ctx: Ctx2D, tile: HatchTile, scale: number): CanvasPattern | null {
+    const smallest = Math.max(0.01, Math.min(tile.widthPt, tile.heightPt));
+    const largest = Math.max(0.01, Math.max(tile.widthPt, tile.heightPt));
+    // Keep the tile inside sane pixel bounds: a 0.4 pt pitch at 96 dpi would be
+    // one pixel across, a 60 pt brick course at 200 dpi over 300.
+    let k = scale;
+    if (smallest * k < MIN_HATCH_TILE_PX) k = MIN_HATCH_TILE_PX / smallest;
+    if (largest * k > MAX_HATCH_TILE_PX) k = MAX_HATCH_TILE_PX / largest;
+    const w = Math.max(1, Math.round(tile.widthPt * k));
+    const h = Math.max(1, Math.round(tile.heightPt * k));
+
+    const key = `${tile.key}|${w}x${h}`;
+    let canvas = this.hatchCache.get(key);
+    if (!canvas) {
+      canvas = createCanvas(w, h);
+      const tctx = get2d(canvas);
+      resetCtx(tctx);
+      tctx.clearRect(0, 0, w, h);
+      // Page points in, device pixels out — `draw()` never sees a resolution.
+      tctx.setTransform(w / tile.widthPt, 0, 0, h / tile.heightPt, 0, 0);
+      tctx.lineJoin = 'miter';
+      tile.draw(tctx, Math.min(w / tile.widthPt, h / tile.heightPt));
+      resetCtx(tctx);
+      this.hatchCache.set(key, canvas, 1);
+    }
+
+    const paint = ctx.createPattern(canvas, 'repeat');
+    if (!paint) return null;
+    // Same anchoring as a texture: tile space → page points, so the hatch is
+    // pinned to the page origin rather than to the tile or the viewport.
+    paint.setTransform(
+      new DOMMatrix().rotate(tile.angle).scale(tile.widthPt / w, tile.heightPt / h),
+    );
+    return paint;
+  }
+
   /** Batched geometry for a layer, rebuilt only when its inputs change. */
   private batchesFor(prep: LayerPrep, scale: number, usePattern: boolean): LayerBatches {
     const style = prep.style;
@@ -1473,6 +1677,7 @@ export class PlanRenderer implements Renderer {
     const style = prep.style;
 
     let pattern: CanvasPattern | null = null;
+    let fillPaint: FillPaintStep[] | null = null;
     if (style.fill.mode === 'texture' && prep.texture) {
       pattern = ctx.createPattern(prep.texture, 'repeat');
       if (pattern) {
@@ -1481,11 +1686,17 @@ export class PlanRenderer implements Renderer {
         const k = prep.tilePt / prep.texture.width;
         pattern.setTransform(new DOMMatrix().rotate(style.fill.rotation).scale(k));
       }
+    } else if (style.fill.mode === 'pattern') {
+      fillPaint = this.hatchPaint(ctx, style, geom.scale);
     }
 
     if (prep.items.length > 0) {
       const built = this.batchesFor(prep, geom.scale, pattern != null);
-      paintLayerBatches(ctx, built, style, { scale: geom.scale, fillPattern: pattern });
+      paintLayerBatches(ctx, built, style, {
+        scale: geom.scale,
+        fillPattern: pattern,
+        fillPaint,
+      });
     }
 
     // `floors` paints even with no sprites ready yet, so a forest layer never

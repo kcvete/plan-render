@@ -57,6 +57,8 @@ import {
 
 import { pathBounds } from '../core/path';
 import {
+  activeClip,
+  clipTargetsPass,
   firstMatchingRule,
   layerRules,
   paintOrder,
@@ -236,6 +238,11 @@ export async function exportLayeredPdfReport(
 
   /* ---- layers ------------------------------------------------------- */
   const order = paintOrder(doc, project);
+  // A clipped pass has to go out as a raster: the mask is applied to the pass's
+  // *composite* by the engine, and `renderLayerToCanvas` below picks it up for
+  // free because it renders through the same project. Vector passes cannot
+  // carry it, so `classifyLayer` is told which ones are clipped.
+  const clip = activeClip(project);
   const report: PdfExportReport['layers'] = [];
   const layerNames: string[] = [];
   let done = 0;
@@ -267,7 +274,16 @@ export async function exportLayeredPdfReport(
     for (const pass of passes) {
       throwIfAborted(options.signal);
       const symbols = planSymbols(pass.items, pass.style.symbols);
-      const mode = classifyLayer(pass.style, pass.items);
+      const clipped =
+        clip !== null &&
+        clipTargetsPass(clip, {
+          layerId,
+          layerName: layer.name,
+          ruleId: pass.ruleId,
+          style: pass.style,
+          items: pass.items,
+        });
+      const mode = classifyLayer(pass.style, pass.items, clipped);
       modes.push(mode);
       if (!on) continue;
 
@@ -491,10 +507,20 @@ function combineModes(modes: readonly LayerMode[]): LayerMode {
  * operator reproduces that, so those layers go out as one image. Textures and
  * tree sprites only need the painted areas rasterised, which leaves their
  * strokes free to stay vectors.
+ *
+ * `clipped` marks a pass the project's site-boundary clip masks. A clip is also
+ * mask algebra over the composite, so it forces the same raster treatment —
+ * without it a flat-coloured layer would go out as vectors and reappear in the
+ * PDF spilling past the boundary it is cut to on screen.
  */
-export function classifyLayer(style: LayerStyle, items: readonly PlanItem[]): LayerMode {
+export function classifyLayer(
+  style: LayerStyle,
+  items: readonly PlanItem[],
+  clipped = false,
+): LayerMode {
   if (layerHasEffects(style.effects)) return 'raster';
-  if (style.fill.mode === 'texture') return 'hybrid';
+  if (clipped) return 'raster';
+  if (style.fill.mode === 'texture' || style.fill.mode === 'pattern') return 'hybrid';
   if (style.symbols.mode !== 'none') return 'hybrid';
   for (const item of items) if (item.kind === 'image') return 'hybrid';
   return 'vector';

@@ -46,6 +46,26 @@ interface Batch {
   join: CanvasLineJoin;
 }
 
+/**
+ * One coat of a styled fill.
+ *
+ * A texture fill is a single `CanvasPattern`; a **hatch** (`fill.mode:
+ * 'pattern'`) is up to three coats — an optional solid wash, then one
+ * page-anchored pattern per line family. Painting the families as separate
+ * coats is what lets a cross-hatch use two arbitrary angles: each family gets
+ * its own axis-aligned tile plus a rotation in the pattern matrix, instead of
+ * one tile that would have to be periodic under both angles at once.
+ *
+ * `alpha` multiplies the batch's own alpha, so a 40 % wash under a full-strength
+ * hatch is one step at `alpha: 0.4` followed by one at `alpha: 1`.
+ */
+export interface FillPaintStep {
+  /** An `rgba(...)` string or a ready-made pattern. */
+  paint: string | CanvasPattern;
+  /** 0..1, multiplied into the batch alpha. */
+  alpha: number;
+}
+
 export interface LayerPaintOptions {
   /** Output px per page pt — sets the hairline width. */
   scale: number;
@@ -53,6 +73,11 @@ export interface LayerPaintOptions {
   skip?: ReadonlySet<number>;
   /** Pattern to use when `style.fill.mode === 'texture'`. */
   fillPattern?: CanvasPattern | null;
+  /**
+   * Coats to lay down for a `fill.mode: 'pattern'` hatch, in order. Takes
+   * precedence over {@link fillPattern} when present.
+   */
+  fillPaint?: readonly FillPaintStep[] | null;
   /** Per-item "does this path enclose an area" flags, keyed by item index. */
   closedFlags?: Uint8Array;
   /**
@@ -144,7 +169,11 @@ export function buildLayerBatches(
   const fillComposite = blendToComposite(style.fill.blend);
   const strokeComposite = blendToComposite(style.stroke.blend);
   const sourceStrokeColor = strokeUsesSourceColor(style);
-  const usePattern = style.fill.mode === 'texture' && (options.usePattern ?? fillPattern != null);
+  // A hatch always paints through `fillPaint`, so — unlike a texture, whose
+  // bitmap may still be synthesising — its batches never carry a flat colour.
+  const usePattern =
+    style.fill.mode === 'pattern' ||
+    (style.fill.mode === 'texture' && (options.usePattern ?? fillPattern != null));
   const styledFill = style.fill.mode !== 'none';
   const strokeOn = style.stroke.enabled;
   // `useSourceWidth` with an explicit non-zero width still means "use my width":
@@ -258,19 +287,35 @@ export function paintLayerBatches(
   ctx: Ctx2D,
   built: LayerBatches,
   style: LayerStyle,
-  options: Pick<LayerPaintOptions, 'scale' | 'fillPattern'>,
+  options: Pick<LayerPaintOptions, 'scale' | 'fillPattern' | 'fillPaint'>,
 ): LayerPaintStats {
   const { batches, texts } = built;
   const fillPattern = options.fillPattern ?? null;
+  const fillPaint = options.fillPaint ?? null;
   const stats: LayerPaintStats = { items: built.items, batches: 0, fills: 0, strokes: 0 };
 
   for (const batch of batches) {
     ctx.globalCompositeOperation = batch.composite;
     ctx.globalAlpha = 1;
     if (batch.kind === 'fill') {
-      ctx.fillStyle = batch.color ? rgba(batch.color, batch.alpha) : (fillPattern as CanvasPattern);
-      if (!batch.color) ctx.globalAlpha = batch.alpha;
-      ctx.fill(batch.path, batch.rule);
+      if (batch.color) {
+        ctx.fillStyle = rgba(batch.color, batch.alpha);
+        ctx.fill(batch.path, batch.rule);
+      } else if (fillPaint && fillPaint.length > 0) {
+        // One `fill()` per coat, over the same geometry: the wash first, then
+        // each hatch family. Where two families cross, the ink doubles up —
+        // which is what a real cross-hatch does with a pen.
+        for (const step of fillPaint) {
+          ctx.globalAlpha = batch.alpha * step.alpha;
+          ctx.fillStyle = step.paint;
+          ctx.fill(batch.path, batch.rule);
+        }
+        ctx.globalAlpha = 1;
+      } else if (fillPattern) {
+        ctx.fillStyle = fillPattern;
+        ctx.globalAlpha = batch.alpha;
+        ctx.fill(batch.path, batch.rule);
+      }
       stats.fills++;
     } else {
       ctx.strokeStyle = rgba(batch.color as string, batch.alpha);

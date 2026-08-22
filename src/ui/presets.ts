@@ -56,6 +56,55 @@ export const moody: Preset = {
     seed: 11,
   },
   post: { exposure: 0.02, contrast: 0.07, saturation: 0.02, temperature: 0.02 },
+
+  // Clip the plate to the site boundary.
+  //
+  // The CAD sheet does not stop at the property line — the meadow fills, the
+  // 43k hatch strokes, the road buffers, the contours and the stream
+  // centrelines all run on across the paper, and the forest scatter throws
+  // canopies wherever a belt polygon reaches. The reference render is a *plate*:
+  // everything areal is cut to `območje` and the shape floats on white.
+  //
+  // `affectsLayers` is an explicit list rather than `'fills'` for two reasons.
+  // `skica` carries all 144 labels — including the "M 1:500" scale note, which
+  // sits well outside the boundary — and clipping a pass clips its text with it.
+  // And `vegetacija` is deliberately left out so canopies may overhang the edge,
+  // which is exactly what the reference does.
+  //
+  // The site shadow replaces the drop shadow `območje` used to carry: that one
+  // was cast by one layer, sat under only the layers above it, and — now that
+  // the boundary layer is itself clipped — would be masked away by its own
+  // outline. This one is cast by the mask, straight onto the paper.
+  clip: {
+    enabled: true,
+    layerName: 'območje',
+    mode: 'inside',
+    // Enough to kill the stair-stepping on a long diagonal boundary without
+    // reading as a blur.
+    feather: 6,
+    // `območje` is one *stroke-only* closed polyline (CONTRACTS §8).
+    fillOverride: 'closed',
+    affectsLayers: [
+      'območje',
+      'skica hatchi',
+      'Ceste_obm_Buffer',
+      'plastnice1m',
+      'vodotoki',
+    ],
+    // Deliberately bigger than the drop shadow it replaces. That one was cast
+    // by a layer at 4 × 9 pt and blur 17, which on a 3370 pt sheet is a hairline
+    // nobody sees; this is a plate lifted off the paper, so the offset has to be
+    // readable at page scale.
+    shadow: {
+      enabled: true,
+      blur: 28,
+      offsetX: 12,
+      offsetY: 26,
+      color: '#585a4e',
+      opacity: 0.55,
+    },
+  },
+
   layers: {
     // Start from "nothing paints" — CAD linework is black and would muddy the
     // render. Each layer below opts its stroke back in.
@@ -111,14 +160,10 @@ export const moody: Preset = {
         // grain sitting on top of the ground rather than as the ground.
         grain: 0.19,
         grainScale: 1.6,
-        dropShadow: {
-          enabled: true,
-          blur: 17,
-          offsetX: 4,
-          offsetY: 9,
-          color: '#5f5f54',
-          opacity: 0.45,
-        },
+        // No drop shadow here any more — `clip.shadow` above casts it from the
+        // mask instead, which puts it under the *whole* stack rather than under
+        // one layer, and survives this layer being clipped to its own outline.
+        dropShadow: { enabled: false },
       },
       stroke: { enabled: true, color: '#8d9a78', width: 0.8, opacity: 0.5, useSourceWidth: false },
     },
@@ -718,6 +763,22 @@ export const blueprint: Preset = {
     seed: 5,
   },
   post: { exposure: 0, contrast: 0.1, saturation: -0.25, temperature: -0.25 },
+
+  // A drawing-office sheet, so the areas are *hatched*, not washed — which is
+  // what `fill.mode: 'pattern'` is for. The clip runs in `'fills'` mode: it
+  // catches every pass that lays down an area (the plate, the fields, the water)
+  // and leaves the linework crossing the sheet edge to edge, which is the look.
+  // No site shadow — a soft grey blob does nothing over a navy ground.
+  clip: {
+    enabled: true,
+    layerName: 'območje',
+    mode: 'inside',
+    feather: 1.5,
+    fillOverride: 'closed',
+    affectsLayers: 'fills',
+    shadow: { enabled: false },
+  },
+
   layers: {
     '*': {
       fill: { mode: 'none' },
@@ -729,16 +790,66 @@ export const blueprint: Preset = {
         useSourceWidth: false,
       },
     },
+    // The plate is graph paper: a wide grid over the navy wash. `fillOverride`
+    // is what makes it paint at all — the boundary is one stroke-only polyline,
+    // so under the default reading this layer never had a fill to colour.
     'območje': {
-      fill: { mode: 'color', color: '#14395c', opacity: 0.55 },
+      fillOverride: 'closed',
+      fill: {
+        mode: 'pattern',
+        color: '#3f7fae',
+        opacity: 0.85,
+        pattern: {
+          id: 'grid',
+          spacing: 26,
+          weight: 0.4,
+          angle: 0,
+          cross: false,
+          crossAngle: 90,
+          crossColor: null,
+          background: '#14395c',
+          backgroundOpacity: 0.62,
+        },
+      },
       stroke: { enabled: true, color: '#dcefff', width: 1.4, opacity: 0.9 },
     },
     // 43.6k hatch strokes at full opacity would be a solid slab — keep them
-    // barely there.
+    // barely there. The green *area* fills on the same layer become the field
+    // hatch: ANSI31, the 45° rule every CAD user reads as "material here".
     'skica hatchi': {
       opacity: 0.35,
       stroke: { enabled: true, color: '#5b8fb5', width: 0.35, opacity: 0.35 },
       fill: { mode: 'color', color: '#17456d', opacity: 0.5 },
+      rules: [
+        {
+          id: 'bp-fields',
+          name: 'Field areas (ANSI31)',
+          match: { kind: 'fill', fillColor: ['#6da33e', '#436426', '#afd9aa'], tolerance: 0.22 },
+          style: {
+            // The layer's 0.35 would halve the hatch again; fold the fade into
+            // the fill instead and keep this pass on the unbuffered path.
+            opacity: 1,
+            fill: {
+              mode: 'pattern',
+              color: '#8fc4e6',
+              opacity: 0.8,
+              scale: 1,
+              rotation: 0,
+              pattern: {
+                id: 'ansi31',
+                spacing: 4.5,
+                weight: 0.32,
+                angle: 45,
+                cross: false,
+                crossAngle: 90,
+                crossColor: null,
+                background: '#17456d',
+                backgroundOpacity: 0.55,
+              },
+            },
+          },
+        },
+      ],
     },
     'skica': {
       stroke: { enabled: true, color: '#9ccbe8', width: 0.4, opacity: 0.5 },

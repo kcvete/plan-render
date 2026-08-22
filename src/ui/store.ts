@@ -17,9 +17,10 @@
  *                      next microtask-ish tick. `flush()` forces it.
  */
 
-import { mergeStyle, styleFor } from '../core/project';
+import { defaultClip, mergeStyle, styleFor } from '../core/project';
 import type {
   BackgroundStyle,
+  ClipStyle,
   LayerStyle,
   PlanDocument,
   PostStyle,
@@ -235,6 +236,21 @@ export class Store {
     const project = this.state.project;
     if (!project) return;
     const next: Project = { ...project, background: mergeStyle(project.background, patch) };
+    this.state = { ...this.state, project: next };
+    this.emit('project');
+    this.schedule(opts.continuous === true);
+  }
+
+  /**
+   * Apply a deep patch to the project's clip-to-boundary settings.
+   *
+   * `Project.clip` is optional — a project that never asked for a clip has no
+   * object to merge into — so the first patch lands on `defaultClip()`.
+   */
+  patchClip(patch: DeepPartial<ClipStyle>, opts: { continuous?: boolean } = {}): void {
+    const project = this.state.project;
+    if (!project) return;
+    const next: Project = { ...project, clip: mergeStyle(project.clip ?? defaultClip(), patch) };
     this.state = { ...this.state, project: next };
     this.emit('project');
     this.schedule(opts.continuous === true);
