@@ -145,14 +145,39 @@ export interface PlanItem {
 
 export interface PlanTextInfo {
   str: string;
-  /** Effective glyph height in page pt. */
+  /** Effective glyph height (em box) in page pt. */
   fontSize: number;
-  /** Text baseline start point, page pt. */
+  /** Text baseline start point, page pt. Same as `matrix[4]` / `matrix[5]`. */
   x: number;
   y: number;
   /** Advance width in page pt. */
   width: number;
   fontName: string;
+  /**
+   * Full glyph transform for the run.
+   *
+   * Maps **canvas text space** — em = 1 unit, `+x` along the baseline, `+y`
+   * *down* (Canvas convention, the opposite of PDF glyph space), origin at the
+   * baseline start — onto page pt. It already carries the font size, the
+   * horizontal scale `Th`, the text rise `Ts`, the text matrix `Tm` and the page
+   * CTM, **including the y-flip correction**, so drawing with
+   *
+   * ```ts
+   * ctx.transform(...compose(matrix, [1 / em, 0, 0, 1 / em, 0, 0]));
+   * ctx.font = `${em}px …`;
+   * ctx.fillText(str, 0, 0);
+   * ```
+   *
+   * lands upright glyphs exactly where pdf.js paints them — rotation, skew and
+   * mirroring included. Without it a label that CAD rotated or mirrored comes
+   * out flipped, because the page CTM's own y-flip is otherwise applied to the
+   * glyph box as well as to the baseline.
+   */
+  matrix: Matrix;
+  /** Baseline direction in page space (y-down), radians. 0 = left-to-right. */
+  angle: number;
+  /** True when the run's transform mirrors the glyphs (negative determinant). */
+  mirrored: boolean;
 }
 
 export interface PlanImageInfo {
@@ -319,6 +344,40 @@ export interface SymbolStyle {
   colorFilter: string[] | null;
 }
 
+/**
+ * Font family bucket the engine substitutes for the PDF's own face.
+ *
+ * We never re-rasterise PDF glyphs (core keeps no font programs), so a label is
+ * always redrawn with a system face; this picks which one.
+ */
+export type TextFontFamily = 'sans' | 'serif' | 'mono';
+
+/** White-ish outline drawn behind a label so it survives a busy texture. */
+export interface TextHaloStyle {
+  enabled: boolean;
+  /** `#rrggbb`. */
+  color: string;
+  /** Outline width in page pt (the stroke straddles the glyph edge). */
+  width: number;
+  /** 0..1. */
+  opacity: number;
+}
+
+/** How a layer's `text` items are redrawn. */
+export interface TextStyle {
+  /** Master switch — `false` hides every label on the layer. */
+  visible: boolean;
+  /** `'source'` keeps the PDF's own text colour; `'color'` overrides with `color`. */
+  mode: 'source' | 'color';
+  color: string;
+  /** 0..1, multiplied into the resolved colour. */
+  opacity: number;
+  fontFamily: TextFontFamily;
+  /** Multiplier on the PDF's font size. 1 = as authored. */
+  sizeScale: number;
+  halo: TextHaloStyle;
+}
+
 export interface LayerStyle {
   /** Master switch for the layer. */
   visible: boolean;
@@ -328,6 +387,8 @@ export interface LayerStyle {
   stroke: StrokeStyle;
   effects: EffectStyle;
   symbols: SymbolStyle;
+  /** Label treatment for the layer's `kind === 'text'` items. */
+  text: TextStyle;
 }
 
 /* ------------------------------------------------------------------ */

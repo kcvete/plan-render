@@ -296,6 +296,9 @@ export function createInspector(store: Store): Inspector {
     });
     body.appendChild(strokeSec.el);
 
+    /* --- text --- */
+    body.appendChild(buildTextSection(layerId, style, patch));
+
     /* --- effects --- */
     const fxSec = section('Effects', { open: false });
     const feather = slider({
@@ -444,6 +447,135 @@ export function createInspector(store: Store): Inspector {
       symSec.setBadge(s.symbols.mode === 'trees' ? 'trees' : null);
     });
     body.appendChild(symSec.el);
+  }
+
+  /**
+   * Text — how the layer's labels are redrawn.
+   *
+   * Labels never come from the PDF's own glyphs (core keeps no font programs),
+   * so everything here is a substitution: which system face, how big relative to
+   * the authored size, what colour, and whether to lay a halo behind it so the
+   * label survives a busy ground texture.
+   */
+  function buildTextSection(
+    layerId: string,
+    style: LayerStyle,
+    patch: (p: DeepPartial<LayerStyle>, continuous?: boolean) => void,
+  ): HTMLElement {
+    const doc = store.get().doc;
+    let labels = 0;
+    if (doc) {
+      for (const item of doc.items) if (item.kind === 'text' && item.layerId === layerId) labels++;
+    }
+
+    const sec = section('Text', { open: false });
+    const visible = checkbox('Show labels', style.text.visible, (v) =>
+      patch({ text: { visible: v } }),
+    );
+    const mode = select(
+      [
+        ['source', 'From PDF'],
+        ['color', 'Override'],
+      ] as const,
+      style.text.mode,
+      (v) => patch({ text: { mode: v } }),
+    );
+    const color = colorInput(style.text.color, (v, c) =>
+      patch({ text: { color: v, mode: 'color' } }, c),
+    );
+    const opacity = slider({
+      min: 0,
+      max: 1,
+      step: 0.01,
+      value: style.text.opacity,
+      onChange: (v, c) => patch({ text: { opacity: v } }, c),
+    });
+    const family = select(
+      [
+        ['sans', 'System sans'],
+        ['serif', 'System serif'],
+        ['mono', 'System mono'],
+      ] as const,
+      style.text.fontFamily,
+      (v) => patch({ text: { fontFamily: v } }),
+    );
+    const sizeScale = slider({
+      min: 0.25,
+      max: 4,
+      step: 0.05,
+      value: style.text.sizeScale,
+      suffix: '×',
+      onChange: (v, c) => patch({ text: { sizeScale: v } }, c),
+    });
+    const haloOn = checkbox('Halo', style.text.halo.enabled, (v) =>
+      patch({ text: { halo: { enabled: v } } }),
+    );
+    const haloColor = colorInput(style.text.halo.color, (v, c) =>
+      patch({ text: { halo: { color: v } } }, c),
+    );
+    const haloWidth = slider({
+      min: 0,
+      max: 4,
+      step: 0.05,
+      value: style.text.halo.width,
+      suffix: 'pt',
+      onChange: (v, c) => patch({ text: { halo: { width: v } } }, c),
+    });
+    const haloOpacity = slider({
+      min: 0,
+      max: 1,
+      step: 0.01,
+      value: style.text.halo.opacity,
+      onChange: (v, c) => patch({ text: { halo: { opacity: v } } }, c),
+    });
+
+    const colorRow = row('Colour', color.el, 'Override colour for every label on this layer');
+    const haloBody = el(
+      'div',
+      { class: 'pr-subblock' },
+      row('Colour', haloColor.el),
+      row('Width', haloWidth.el, 'Outline width in page pt — 0.4–0.8 reads well at print sizes'),
+      row('Opacity', haloOpacity.el),
+    );
+    const controls = el(
+      'div',
+      {},
+      row('Colour source', mode.el, "Keep the PDF's text colour, or override it"),
+      colorRow,
+      row('Opacity', opacity.el),
+      row('Font', family.el, 'PDF glyphs are never re-used — labels are redrawn with a system face'),
+      row('Size', sizeScale.el, 'Multiplier on the size the PDF authored'),
+      el('div', { class: 'pr-shadow' }, wideRow(haloOn.el), haloBody),
+    );
+
+    sec.body.append(
+      wideRow(visible.el),
+      el('p', {
+        class: 'pr-hint',
+        text: labels === 0 ? 'No labels on this layer.' : `${labels.toLocaleString()} label runs`,
+      }),
+      controls,
+    );
+
+    syncers.push((s) => {
+      visible.set(s.text.visible);
+      mode.set(s.text.mode);
+      color.set(s.text.color);
+      opacity.set(s.text.opacity);
+      family.set(s.text.fontFamily);
+      sizeScale.set(s.text.sizeScale);
+      haloOn.set(s.text.halo.enabled);
+      haloColor.set(s.text.halo.color);
+      haloWidth.set(s.text.halo.width);
+      haloOpacity.set(s.text.halo.opacity);
+      colorRow.hidden = s.text.mode !== 'color';
+      haloBody.hidden = !s.text.halo.enabled;
+      controls.hidden = !s.text.visible;
+      sec.el.classList.toggle('is-disabled', !s.text.visible || labels === 0);
+      sec.setBadge(!s.text.visible ? 'hidden' : s.text.halo.enabled ? 'halo' : null);
+    });
+
+    return sec.el;
   }
 
   /* ------------------------------------------------------------------ */

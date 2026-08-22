@@ -612,9 +612,32 @@ function measureGlyphs(glyphs: unknown[], gs: GState): GlyphRun {
   return { str, tx };
 }
 
+/** Fraction of the em box above / below the baseline, for the run bbox. */
+const ASCENT = 0.85;
+const DESCENT = 0.25;
+
 /**
- * Approximate text bbox: the baseline segment grown by the em box. Good enough
- * for hit-testing and layer attribution; we never re-render PDF glyphs.
+ * Build a text run, carrying the **full glyph transform** so the engine can
+ * redraw the label exactly where the PDF put it.
+ *
+ * PDF composes glyphs through
+ *
+ * ```
+ * Trm = [Tfs·Th  0       0]        [Tm]        [CTM]
+ *       [0       Tfs     0]   ×          ×
+ *       [0       Ts      1]
+ * ```
+ *
+ * and PDF glyph space is **y-up** while Canvas text space is **y-down**, so the
+ * `Tfs` block is written with a negated `d` (`[Tfs·Th, 0, 0, -Tfs, 0, Ts]`).
+ * That negation is the y-flip correction: the page CTM already flips y once to
+ * get page-pt/y-down coordinates, and without a matching flip inside the glyph
+ * box every label comes out upside-down/mirrored — only unrotated runs survive
+ * by accident, because there the two flips cancel in the baseline position but
+ * not in the glyph orientation.
+ *
+ * The bbox is the baseline segment grown by the em box, transformed — so it
+ * stays correct for rotated runs (CAD rotates plenty of them).
  */
 function makeTextItem(
   index: number,
@@ -623,21 +646,34 @@ function makeTextItem(
   tm: Matrix,
   run: GlyphRun,
 ): PlanItem | null {
+  // Baseline-only transform: `run.tx` is an advance in *text space*, where the
+  // font size and Th are already folded in by `measureGlyphs`.
   const trm = compose(gs.ctm, compose(tm, [1, 0, 0, 1, 0, gs.textRise]));
   const s = scaleOf(trm);
   if (!Number.isFinite(s) || s === 0) return null;
+
+  const fs = gs.fontSize;
+  const matrix = compose(gs.ctm, compose(tm, [fs * gs.hScale, 0, 0, -fs, 0, gs.textRise]));
+  if (!matrix.every(Number.isFinite)) return null;
+
   const x0 = applyX(trm, 0, 0);
   const y0 = applyY(trm, 0, 0);
   const x1 = applyX(trm, run.tx, 0);
   const y1 = applyY(trm, run.tx, 0);
-  const size = Math.abs(gs.fontSize) * s;
-  const pad = size;
-  const bbox: Rect = {
-    x: Math.min(x0, x1) - pad * 0.1,
-    y: Math.min(y0, y1) - pad * 0.85,
-    w: Math.abs(x1 - x0) + pad * 0.2,
-    h: Math.abs(y1 - y0) + pad * 1.05,
-  };
+  const size = Math.abs(fs) * s;
+
+  // Em-box offsets in page pt, taken from the glyph matrix so rotation applies.
+  const upX = matrix[2] * -ASCENT;
+  const upY = matrix[3] * -ASCENT;
+  const downX = matrix[2] * DESCENT;
+  const downY = matrix[3] * DESCENT;
+  const xs = [x0 + upX, x1 + upX, x0 + downX, x1 + downX];
+  const ys = [y0 + upY, y1 + upY, y0 + downY, y1 + downY];
+  const bx = Math.min(...xs);
+  const by = Math.min(...ys);
+  const bbox: Rect = { x: bx, y: by, w: Math.max(...xs) - bx, h: Math.max(...ys) - by };
+
+  const det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
   return {
     index,
     layerId,
@@ -663,6 +699,9 @@ function makeTextItem(
       y: y0,
       width: Math.hypot(x1 - x0, y1 - y0),
       fontName: gs.fontName,
+      matrix,
+      angle: Math.atan2(matrix[1], matrix[0]),
+      mirrored: det < 0,
     },
   };
 }

@@ -17,6 +17,8 @@ import {
   type ShadowStyle,
   type StrokeStyle,
   type SymbolStyle,
+  type TextHaloStyle,
+  type TextStyle,
 } from '../types';
 
 export function defaultShadow(): ShadowStyle {
@@ -74,6 +76,26 @@ export function defaultSymbols(): SymbolStyle {
   };
 }
 
+export function defaultTextHalo(): TextHaloStyle {
+  return { enabled: false, color: '#ffffff', width: 0.4, opacity: 0.9 };
+}
+
+/**
+ * Labels default to "reproduce the PDF": visible, in the source colour, at the
+ * authored size. A preset opts into an override colour or a halo.
+ */
+export function defaultText(): TextStyle {
+  return {
+    visible: true,
+    mode: 'source',
+    color: '#3c3c3c',
+    opacity: 1,
+    fontFamily: 'sans',
+    sizeScale: 1,
+    halo: defaultTextHalo(),
+  };
+}
+
 export function defaultLayerStyle(): LayerStyle {
   return {
     visible: true,
@@ -82,6 +104,7 @@ export function defaultLayerStyle(): LayerStyle {
     stroke: defaultStroke(),
     effects: defaultEffects(),
     symbols: defaultSymbols(),
+    text: defaultText(),
   };
 }
 

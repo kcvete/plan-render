@@ -16,7 +16,7 @@
 
 import { replayPath } from '../core/path';
 import { resolveStrokeMode } from '../core/project';
-import type { LayerStyle, PlanItem } from '../types';
+import type { LayerStyle, PlanItem, TextFontFamily } from '../types';
 import type { Ctx2D } from './canvas';
 import { rgba } from './color';
 import { blendToComposite } from './composite';
@@ -275,38 +275,110 @@ export function paintLayerBatches(
   return stats;
 }
 
+/** System stacks substituted for the PDF's own face. */
+const FONT_STACKS: Record<TextFontFamily, string> = {
+  sans: 'ui-sans-serif, system-ui, "Helvetica Neue", Arial, sans-serif',
+  serif: 'ui-serif, Georgia, "Times New Roman", Times, serif',
+  mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+};
+
+/**
+ * Font size used for the *local* text space, in "em px".
+ *
+ * Glyphs are laid out at this size and then scaled onto the page by the run
+ * matrix, so the number only sets numeric precision — the rasteriser still sees
+ * the fully composed CTM and renders at output resolution. 100 keeps the
+ * `measureText` ratio well away from Canvas' sub-pixel rounding.
+ */
+const EM = 100;
+
+/** Keep a substituted face from being stretched into nonsense. */
+const MIN_SQUEEZE = 0.5;
+const MAX_SQUEEZE = 2;
+
 /**
  * Labels are re-drawn from `text.str`, never re-rasterised from the PDF's
- * glyphs — core deliberately keeps no font programs. Positions come from the
- * recorded baseline, and the run is squeezed to the recorded advance width so
- * a substituted face still lands where CAD put it.
+ * glyphs — core deliberately keeps no font programs.
+ *
+ * Every run carries the full glyph transform (`PlanTextInfo.matrix`: `Tfs·Th`,
+ * the rise, `Tm`, the page CTM **and** the y-flip that turns PDF's y-up glyph
+ * space into Canvas' y-down one). Drawing under that matrix is what makes
+ * rotated labels come out upright and in place instead of mirrored — the old
+ * code dropped the matrix entirely and drew axis-aligned at the baseline point,
+ * which only ever looked right for unrotated runs.
+ *
+ * On top of the transform the run is squeezed horizontally to the advance width
+ * the PDF recorded, so a substituted face still ends where CAD ended it.
  */
 function paintText(ctx: Ctx2D, items: readonly PlanItem[], style: LayerStyle, scale: number): void {
-  ctx.globalCompositeOperation = blendToComposite(style.fill.blend);
+  const text = style.text;
+  if (!text || !text.visible || text.opacity <= 0) return;
+
+  const sizeScale = text.sizeScale > 0 ? text.sizeScale : 1;
+  const font = `${EM}px ${FONT_STACKS[text.fontFamily] ?? FONT_STACKS.sans}`;
+  const halo = text.halo;
+  const haloOn = halo?.enabled === true && halo.width > 0 && halo.opacity > 0;
+
+  ctx.save();
+  // Labels are an overlay: keep them out of the layer's fill blend so a
+  // multiplying ground texture cannot eat them.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
+  ctx.font = font;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.setLineDash([]);
+
   for (const item of items) {
     const info = item.text;
     if (!info || !info.str) continue;
-    const color =
-      style.fill.mode === 'none' ? (item.fillColor ?? item.strokeColor) : style.fill.color;
+
+    const color = text.mode === 'source' ? (item.fillColor ?? item.strokeColor ?? text.color) : text.color;
     if (!color) continue;
-    const alpha = style.fill.mode === 'none' ? item.fillAlpha : style.fill.opacity;
+    const alpha = (text.mode === 'source' ? item.fillAlpha : 1) * text.opacity;
     if (alpha <= 0) continue;
-    const size = Math.max(info.fontSize, 0.5 / scale);
-    ctx.font = `${size}px ui-sans-serif, system-ui, "Helvetica Neue", Arial, sans-serif`;
-    ctx.fillStyle = rgba(color, alpha);
-    const measured = ctx.measureText(info.str).width;
-    if (info.width > 0 && measured > 0 && Math.abs(measured - info.width) / info.width > 0.08) {
-      ctx.save();
-      ctx.translate(info.x, info.y);
-      ctx.scale(info.width / measured, 1);
-      ctx.fillText(info.str, 0, 0);
-      ctx.restore();
-    } else {
-      ctx.fillText(info.str, info.x, info.y);
+
+    const m = info.matrix;
+    if (!m) continue;
+
+    // Horizontal squeeze: match the PDF's advance, measured in em units so the
+    // comparison is independent of `sizeScale` and of the local `EM`.
+    let squeeze = 1;
+    if (info.width > 0 && info.fontSize > 0) {
+      const measuredEm = ctx.measureText(info.str).width / EM;
+      if (measuredEm > 0) {
+        const targetEm = info.width / info.fontSize;
+        const ratio = targetEm / measuredEm;
+        if (Number.isFinite(ratio)) squeeze = Math.min(MAX_SQUEEZE, Math.max(MIN_SQUEEZE, ratio));
+      }
     }
+
+    const kx = (sizeScale * squeeze) / EM;
+    const ky = sizeScale / EM;
+    const a = m[0] * kx;
+    const b = m[1] * kx;
+    const c = m[2] * ky;
+    const d = m[3] * ky;
+    if (!Number.isFinite(a) || !Number.isFinite(d) || (a === 0 && b === 0)) continue;
+
+    ctx.save();
+    ctx.transform(a, b, c, d, m[4], m[5]);
+    if (haloOn) {
+      // `width` is a page-pt stroke width; convert through the local unit size.
+      const unit = Math.sqrt(Math.abs(a * d - b * c)) || 1;
+      const minWidth = 1 / (scale * unit);
+      ctx.lineWidth = Math.max(halo.width / unit, minWidth);
+      ctx.strokeStyle = rgba(halo.color, halo.opacity * text.opacity);
+      ctx.strokeText(info.str, 0, 0);
+    }
+    ctx.fillStyle = rgba(color, alpha);
+    ctx.fillText(info.str, 0, 0);
+    ctx.restore();
   }
+
+  ctx.restore();
 }
 
 /**

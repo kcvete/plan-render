@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>plan-render text test</title>
+    <style>
+      body {
+        margin: 0;
+        background: #14161a;
+        color: #d8dbe0;
+        font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+        padding: 16px;
+      }
+      pre {
+        white-space: pre-wrap;
+      }
+      canvas {
+        border: 1px solid #2a2e35;
+        max-width: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <pre id="log">booting…</pre>
+    <canvas id="stage"></canvas>
+    <script type="module" src="./text-page.ts"></script>
+  </body>
+</html>
