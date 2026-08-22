@@ -65,7 +65,10 @@ import {
   getTreeSprites,
   peekTexture,
   peekTreeSprites,
+  resolveTintMode,
   textureSizeFor,
+  tintTexture,
+  type TintMode,
 } from './assets';
 import { type BackgroundPaint, paintBackground, paintGlobalOverlay } from './background';
 import { type BlurBackend, createBlurBackend } from './blur';
@@ -1160,7 +1163,13 @@ export class PlanRenderer implements Renderer {
         base ??= await getTexture(req);
         texture =
           style.fill.tint > 0
-            ? await this.tint(base, `${req.kind}|${req.seed}`, style.fill.color, style.fill.tint)
+            ? await this.tint(
+                base,
+                `${req.kind}|${req.seed}`,
+                style.fill.color,
+                style.fill.tint,
+                resolveTintMode(style.fill),
+              )
             : base;
       }
 
@@ -1237,23 +1246,22 @@ export class PlanRenderer implements Renderer {
     };
   }
 
-  private tint(base: ImageBitmap, identity: string, color: string, amount: number): Promise<ImageBitmap> {
+  private tint(
+    base: ImageBitmap,
+    identity: string,
+    color: string,
+    amount: number,
+    mode: TintMode,
+  ): Promise<ImageBitmap> {
     // `identity` (kind|seed) keeps two textures of equal size and tint apart.
-    const key = `${identity}|${base.width}x${base.height}|${color}|${amount}`;
+    const key = `${identity}|${base.width}x${base.height}|${color}|${amount}|${mode}`;
     let entry = this.tintCache.get(key);
     if (!entry) {
-      entry = (async () => {
-        const canvas = createCanvas(base.width, base.height);
-        const ctx = get2d(canvas);
-        ctx.drawImage(base, 0, 0);
-        // `color` keeps the texture's luminance and adopts the style hue.
-        ctx.globalCompositeOperation = 'color';
-        ctx.globalAlpha = Math.min(1, amount);
-        ctx.fillStyle = color;
-        ctx.fillRect(0, 0, base.width, base.height);
-        resetCtx(ctx);
-        return await createImageBitmap(canvas);
-      })();
+      // The two modes live in `./assets` next to the texture cache they feed:
+      // `'palette'` re-tints every texel the way the procedural recipes re-tint
+      // their palette (so a white tint lightens), `'hue'` is the original
+      // luminance-preserving composite.
+      entry = tintTexture(base, color, amount, mode);
       this.tintCache.set(key, entry, base.width * base.height * 4);
     }
     return entry;

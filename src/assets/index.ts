@@ -23,9 +23,11 @@
 
 export {
   DEFAULT_TEXTURE_SIZE,
+  FALLBACK_TEXTURE_ID,
   TEXTURE_IDS,
   TEXTURE_INFO,
   clearTextureCache,
+  isBuiltinTexture,
   defaultSeed as defaultTextureSeed,
   generateTexture,
   generateTextureData,
@@ -41,9 +43,11 @@ export {
 export {
   DEFAULT_SPRITE_COUNT,
   DEFAULT_SPRITE_SIZE,
+  FALLBACK_SPRITE_SET_ID,
   SPRITE_SET_IDS,
   SPRITE_SET_INFO,
   clearSpriteCache,
+  isBuiltinSpriteSet,
   defaultSpriteSeed,
   generateTreeSprites,
   generateTreeSpriteData,
@@ -67,6 +71,40 @@ export {
   type Rgb,
   type RgbaImage,
 } from './raster.ts';
+
+export {
+  CUSTOM_PREFIX,
+  MAX_TILE_SIZE,
+  SPRITE_STORE_SIZE,
+  THUMB_SIZE,
+  awaitPendingRestore,
+  clearImportedCaches,
+  customIdsInProject,
+  deleteImportedSpriteSet,
+  deleteImportedTexture,
+  embedProjectAssets,
+  hashOf,
+  importSpriteSet,
+  importTexture,
+  importedLabel,
+  importedSpriteSet,
+  importedTexture,
+  importedThumbUrl,
+  importsAreSessionOnly,
+  isCustomId,
+  listImportedSpriteSets,
+  listImportedTextures,
+  loadImportedAssets,
+  makeTileable,
+  onImportedAssetsChanged,
+  previewTile,
+  resolveImportedSprites,
+  resolveImportedTexture,
+  resolveImportedTextureData,
+  restoreProjectAssets,
+  type ImportSpriteSetOptions,
+  type ImportTextureOptions,
+} from './imported.ts';
 
 export { Rng, mixSeed, seedFromString } from './rng.ts';
 export { fbm2, perlin2, valueNoise2, warpedFbm2, worley2 } from './noise.ts';

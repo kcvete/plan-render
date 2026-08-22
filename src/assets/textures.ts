@@ -25,7 +25,18 @@
  * flattening its internal contrast (see `retint()`).
  */
 import { LruCache } from '../core/lru.ts';
-import type { GenerateTexture, TextureId, TextureRequest } from '../types.ts';
+import type {
+  BuiltinTextureId,
+  GenerateTexture,
+  TextureId,
+  TextureRequest,
+} from '../types.ts';
+import {
+  awaitPendingRestore,
+  isCustomId,
+  onImportedAssetsChanged,
+  resolveImportedTexture,
+} from './imported.ts';
 import { clamp, fbm2, smoothstep, valueNoise2, warpedFbm2, warpedWorley2 } from './noise.ts';
 import {
   createImage,
@@ -564,7 +575,7 @@ const canopyFine = (u: number, v: number, size: number, seed: number): number =>
 /* Registry                                                            */
 /* ------------------------------------------------------------------ */
 
-const RECIPES: Record<TextureId, Recipe> = {
+const RECIPES: Record<BuiltinTextureId, Recipe> = {
   sage: {
     label: 'Sage ground',
     description: 'Mottled sage/olive — the reference ground texture.',
@@ -713,7 +724,7 @@ const RECIPES: Record<TextureId, Recipe> = {
 };
 
 /** Every built-in texture id, in a sensible presentation order. */
-export const TEXTURE_IDS: readonly TextureId[] = [
+export const TEXTURE_IDS: readonly BuiltinTextureId[] = [
   'sage',
   'grass',
   'meadow',
@@ -728,7 +739,7 @@ export const TEXTURE_IDS: readonly TextureId[] = [
 ];
 
 export interface TextureInfo {
-  id: TextureId;
+  id: BuiltinTextureId;
   label: string;
   description: string;
   /** The palette's mid colour — handy as a UI swatch before the tile exists. */
@@ -745,6 +756,18 @@ export const TEXTURE_INFO: readonly TextureInfo[] = TEXTURE_IDS.map((id) => ({
 
 /** Default tile edge, in px. Power of two so WebGL can use `REPEAT`. */
 export const DEFAULT_TEXTURE_SIZE = 1024;
+
+/**
+ * What an unresolvable texture id degrades to. `sage` is the reference ground
+ * (`samples/STYLE-NOTE.md`), so a project that names a missing import still
+ * renders as a plausible plan rather than as nothing.
+ */
+export const FALLBACK_TEXTURE_ID = 'sage' satisfies BuiltinTextureId;
+
+/** True when `id` names a built-in recipe rather than an import. */
+export function isBuiltinTexture(id: string): id is BuiltinTextureId {
+  return Object.prototype.hasOwnProperty.call(RECIPES, id);
+}
 
 function roundPow2(n: number): number {
   const clamped = Math.max(16, Math.min(4096, Math.round(n)));
@@ -768,6 +791,12 @@ export function defaultSeed(kind: TextureId): number {
  */
 export function generateTextureData(req: TextureRequest): RgbaImage {
   const kind = req.kind;
+  if (isCustomId(kind)) {
+    // Imported bitmaps live in IndexedDB and are resolved asynchronously by
+    // `generateTexture`. There is deliberately no DOM-free/synchronous path for
+    // them — see the module header of `imported.ts`.
+    throw new Error(`assets: "${kind}" is an imported texture — use generateTexture()`);
+  }
   const recipe = RECIPES[kind];
   if (!recipe) throw new Error(`assets: unknown texture "${String(kind)}"`);
 
@@ -936,7 +965,9 @@ export const generateTexture: GenerateTexture = (req: TextureRequest) => {
   const key = cacheKey(n.kind, n.seed, n.size, n.color);
   let promise = bitmapCache.get(key);
   if (!promise) {
-    promise = toImageBitmap(getTextureData(n)).catch((err: unknown) => {
+    promise = (
+      isCustomId(n.kind) ? importedTile(n.kind, n.size) : toImageBitmap(getTextureData(n))
+    ).catch((err: unknown) => {
       bitmapCache.delete(key);
       throw err;
     });
@@ -944,6 +975,26 @@ export const generateTexture: GenerateTexture = (req: TextureRequest) => {
   }
   return promise;
 };
+
+/**
+ * Resolve `custom:<hash>` against the imported-asset store, falling back to the
+ * reference ground texture when the browser has never seen that hash.
+ *
+ * A project file that names an import nobody has restored must still render —
+ * degrading to `sage` with a warning is the same contract `parseProject` uses
+ * for an unknown id (see `src/core/project.ts`).
+ */
+async function importedTile(id: TextureId, size: number): Promise<ImageBitmap> {
+  try {
+    await awaitPendingRestore();
+    return await resolveImportedTexture(id, size);
+  } catch (err) {
+    console.warn(`plan-render: ${String(err)} — falling back to "${FALLBACK_TEXTURE_ID}"`);
+    return await toImageBitmap(
+      getTextureData({ kind: FALLBACK_TEXTURE_ID, seed: defaultSeed(FALLBACK_TEXTURE_ID), size }),
+    );
+  }
+}
 
 export interface TextureOptions {
   seed?: number;
@@ -1011,6 +1062,27 @@ export function getTextureThumbnail(
 ): Promise<ImageBitmap> {
   return toImageBitmap(getTextureThumbnailData(id, thumbSize, opts));
 }
+
+/**
+ * Drop every cached tile whose id is an import.
+ *
+ * An import landing, being re-tiled under another seamless mode, or being
+ * deleted all change what a `custom:` id resolves to — including the case where
+ * it previously resolved to the {@link FALLBACK_TEXTURE_ID} because the hash was
+ * unknown. Built-in tiles are deterministic and are left alone.
+ */
+function dropCustomTiles(): void {
+  for (const cache of [dataCache, bitmapCache, canvasCache, thumbCache] as {
+    entries(): IterableIterator<[string, unknown]>;
+    delete(key: string): boolean;
+  }[]) {
+    for (const [key] of [...cache.entries()]) {
+      if (isCustomId(key)) cache.delete(key);
+    }
+  }
+}
+
+onImportedAssetsChanged(dropCustomTiles);
 
 /** Drop every cached tile (e.g. before a memory-sensitive giant export). */
 export function clearTextureCache(): void {

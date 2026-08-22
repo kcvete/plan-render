@@ -2,9 +2,13 @@
 
 Owner: **assets agent**. Contract: [`../../CONTRACTS.md#6-assets-contract-srcassets`](../../CONTRACTS.md).
 
-Everything is generated in-process from a seeded integer hash — no network, no
-binary assets committed, no `Math.random()`. The same request always produces
-the same bytes.
+The built-in art is generated in-process from a seeded integer hash — no
+network, no binary assets committed, no `Math.random()`. The same request always
+produces the same bytes.
+
+The one exception is art the *user* imports (`imported.ts`): still no network —
+the bytes come off their disk — but the pixels are theirs, so they live in
+IndexedDB, keyed by content hash, and get their own section below.
 
 ## Files
 
@@ -13,8 +17,9 @@ the same bytes.
 | `rng.ts` | Integer avalanche hashes, `mulberry32`, the `Rng` helper, `seedFromString`. |
 | `noise.ts` | **Tileable** value/Perlin noise, fBm, Worley, domain warping. Hand-written, no deps. |
 | `raster.ts` | Colour maths (hex ↔ RGB, HSL re-tinting, 3-stop ramp), scalar-field ops (wrapping box blur, wrapping line stamps), and the `ImageBitmap`/canvas bridge. |
-| `textures.ts` | The 11 `TextureId` recipes + registry/cache. |
+| `textures.ts` | The 11 `BuiltinTextureId` recipes + registry/cache. |
 | `sprites.ts` | The 4 tree families (+ `mixed`) + registry/cache. |
+| `imported.ts` | **User-supplied** textures and sprite sets: IndexedDB store, seamless processing, project embedding. |
 | `index.ts` | Public surface — import from here. |
 
 ## Public API
@@ -42,6 +47,39 @@ const sprite = pickSprite(trees, style.symbols.seed, item.index);
   `getTextureThumbnail(id, px)` renders a swatch.
 * Everything is cached by its full request key. `clearTextureCache()` /
   `clearSpriteCache()` release it.
+
+## Imported art (`custom:<hash>`)
+
+A `TextureId` / `SpriteSetId` is either a built-in id or `custom:` + the first 16
+hex digits of the SHA-256 of the uploaded bytes. `imported.ts` owns those:
+
+```ts
+const ref = await importTexture(file, { seamless: 'blend' });   // -> custom:ab12…
+await getTexture(ref.id, { size: 1024 });                       // resolves it
+```
+
+* **Content-addressed.** Re-importing the same bytes updates the existing record
+  rather than making a second copy, and a project file can name art by hash.
+* **Stored in IndexedDB** (`plan-render-assets`): the original blob, a square
+  power-of-two ≤1024 tileable version, a 96 px thumbnail, the name and the
+  seamless mode. Browsers with storage blocked fall back to a session-only map.
+* **Seamless modes.** `'blend'` (default) offsets the image by half a tile — which
+  makes the wrap an exact slice of the interior — and then heals the cross seam
+  that lands in the middle by diffusing the mismatch out over a feathered band.
+  `'mirror'` mirrors one quadrant into four. `'none'` uses the image as-is.
+  `npm run custom-texture` scores `samples/ref-texture.png` at **1.04 / 1.01 ×**
+  under `'blend'` and **0.00 ×** under `'mirror'`, on the same scale the table
+  below uses.
+* **Sprite sets** trim the transparent border, centre the art in a 256² square,
+  take each canopy radius from the *equivalent-area* radius of its own alpha, and
+  optionally synthesise a squashed, blurred ground shadow.
+* **Main thread only.** `src/assetWorker.ts` declines `custom:` ids: resolving one
+  is a `drawImage`, not a synthesis, and a second IndexedDB connection in the
+  worker would buy nothing. See the header of `imported.ts`.
+* **Unknown ids never throw.** `parseProject` keeps a well-formed `custom:` id and
+  the generator degrades to `sage` / `broadleaf` with a console warning if the
+  hash is not in this browser; when the file later arrives, the store broadcasts
+  a change event and every cache drops its `custom:` entries.
 
 ## Guarantees
 

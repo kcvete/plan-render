@@ -10,6 +10,7 @@
  * no `onExportDxf` callback is wired.
  */
 
+import { embedProjectAssets } from '../assets/imported';
 import { parseProject, retargetProject, serializeProject, type RetargetResult } from '../core/project';
 import { exportLayeredPdfReport } from '../export/pdfExport';
 import type { Project } from '../types';
@@ -131,15 +132,47 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     }),
   );
   const importBtn = iconButton('upload', 'Import preset JSON', () => importInput.click());
+
+  /*
+   * Imported textures / sprite sets are referenced by content hash, which keeps
+   * a preset small and lets two projects share one copy in IndexedDB — but a
+   * hash means nothing on a machine that has never seen the source PNG. This
+   * checkbox inlines those images as data URLs so the file travels on its own;
+   * `parseProject` puts them back into IndexedDB on the far side.
+   */
+  const embedAssets = el('input', { class: 'pr-check', attrs: { type: 'checkbox' } });
+  const embedLabel = el(
+    'label',
+    {
+      class: 'pr-checkwrap',
+      title: 'Inline imported textures and sprites into the JSON so it opens anywhere',
+    },
+    embedAssets,
+    el('span', { text: 'With images' }),
+  );
+
   const exportJsonBtn = iconButton('download', 'Export preset JSON', () => {
     const project = store.project;
     if (!project) return;
     const name = `${(project.name || 'preset').toLowerCase().replace(/\s+/g, '-')}.json`;
-    downloadBlob(
-      new Blob([serializeProject(project, store.doc ?? undefined)], { type: 'application/json' }),
-      name,
-    );
-    store.setStatus(`Saved ${name}`);
+    const save = (payload: Project): void => {
+      downloadBlob(
+        new Blob([serializeProject(payload, store.doc ?? undefined)], { type: 'application/json' }),
+        name,
+      );
+      store.setStatus(`Saved ${name}`);
+    };
+    if (!embedAssets.checked) {
+      save({ ...project, assets: undefined });
+      return;
+    }
+    store.setStatus('Collecting imported images…');
+    void embedProjectAssets(project)
+      .then((assets) => {
+        const count = assets.textures.length + assets.spriteSets.length;
+        save(count > 0 ? { ...project, assets } : { ...project, assets: undefined });
+      })
+      .catch((err: unknown) => store.setStatus(`Export failed: ${String(err)}`));
   });
 
   /* --- PNG export ----------------------------------------------------- */
@@ -382,6 +415,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       presetSelect,
       importBtn,
       exportJsonBtn,
+      embedLabel,
     ),
     el(
       'div',

@@ -36,7 +36,19 @@
  * count)` request always produces identical pixels.
  */
 import { LruCache } from '../core/lru.ts';
-import type { GenerateTreeSprites, SpriteRequest, SpriteSetId, TreeSprite } from '../types.ts';
+import type {
+  BuiltinSpriteSetId,
+  GenerateTreeSprites,
+  SpriteRequest,
+  SpriteSetId,
+  TreeSprite,
+} from '../types.ts';
+import {
+  awaitPendingRestore,
+  isCustomId,
+  onImportedAssetsChanged,
+  resolveImportedSprites,
+} from './imported.ts';
 import { clamp, fbm2, smoothstep } from './noise.ts';
 import {
   blurField,
@@ -89,7 +101,7 @@ interface SpriteSetDef {
   shadowSquash: number;
 }
 
-const SETS: Record<Exclude<SpriteSetId, 'mixed'>, SpriteSetDef> = {
+const SETS: Record<Exclude<BuiltinSpriteSetId, 'mixed'>, SpriteSetDef> = {
   broadleaf: {
     label: 'Broadleaf',
     description: 'Round deciduous crowns — oak, chestnut, lime.',
@@ -174,7 +186,7 @@ const SETS: Record<Exclude<SpriteSetId, 'mixed'>, SpriteSetDef> = {
  * star was the single loudest artefact in the old render. `'conifer'` is still
  * selectable on its own for plans that really are evergreen.
  */
-const MIXED_ORDER: Exclude<SpriteSetId, 'mixed'>[] = [
+const MIXED_ORDER: Exclude<BuiltinSpriteSetId, 'mixed'>[] = [
   'broadleaf',
   'broadleaf',
   'broadleaf',
@@ -182,7 +194,7 @@ const MIXED_ORDER: Exclude<SpriteSetId, 'mixed'>[] = [
   'shrub',
 ];
 
-export const SPRITE_SET_IDS: readonly SpriteSetId[] = [
+export const SPRITE_SET_IDS: readonly BuiltinSpriteSetId[] = [
   'broadleaf',
   'conifer',
   'olive',
@@ -191,14 +203,14 @@ export const SPRITE_SET_IDS: readonly SpriteSetId[] = [
 ];
 
 export interface SpriteSetInfo {
-  id: SpriteSetId;
+  id: BuiltinSpriteSetId;
   label: string;
   description: string;
 }
 
 export const SPRITE_SET_INFO: readonly SpriteSetInfo[] = [
-  ...SPRITE_SET_IDS.filter((id): id is Exclude<SpriteSetId, 'mixed'> => id !== 'mixed').map((id) => ({
-    id: id as SpriteSetId,
+  ...SPRITE_SET_IDS.filter((id): id is Exclude<BuiltinSpriteSetId, 'mixed'> => id !== 'mixed').map((id) => ({
+    id: id as BuiltinSpriteSetId,
     label: SETS[id].label,
     description: SETS[id].description,
   })),
@@ -207,6 +219,14 @@ export const SPRITE_SET_INFO: readonly SpriteSetInfo[] = [
 
 export const DEFAULT_SPRITE_SIZE = 128;
 export const DEFAULT_SPRITE_COUNT = 12;
+
+/** What an unresolvable sprite-set id degrades to. */
+export const FALLBACK_SPRITE_SET_ID = 'broadleaf' satisfies BuiltinSpriteSetId;
+
+/** True when `id` names a built-in family rather than an import. */
+export function isBuiltinSpriteSet(id: string): id is BuiltinSpriteSetId {
+  return id === 'mixed' || Object.prototype.hasOwnProperty.call(SETS, id);
+}
 
 /** Stable per-set default seed. */
 export function defaultSpriteSeed(set: SpriteSetId): number {
@@ -224,7 +244,7 @@ export interface TreeSpriteData {
   /** Nominal canopy radius in sprite px (art is centred on `size / 2`). */
   radius: number;
   /** Which family this variant came from — useful when `set === 'mixed'`. */
-  set: Exclude<SpriteSetId, 'mixed'>;
+  set: Exclude<BuiltinSpriteSetId, 'mixed'>;
 }
 
 interface Clump {
@@ -483,9 +503,12 @@ function buildSprite(def: SpriteSetDef, size: number, seed: number): TreeSpriteD
 }
 
 /** Resolve which family variant `i` of a request should use. */
-function setForIndex(set: SpriteSetId, i: number): Exclude<SpriteSetId, 'mixed'> {
-  if (set !== 'mixed') return set;
-  return MIXED_ORDER[i % MIXED_ORDER.length] as Exclude<SpriteSetId, 'mixed'>;
+function setForIndex(set: SpriteSetId, i: number): Exclude<BuiltinSpriteSetId, 'mixed'> {
+  if (set === 'mixed') return MIXED_ORDER[i % MIXED_ORDER.length] as Exclude<BuiltinSpriteSetId, 'mixed'>;
+  if (isCustomId(set)) {
+    throw new Error(`assets: "${set}" is an imported sprite set — use generateTreeSprites()`);
+  }
+  return set;
 }
 
 function roundPow2(n: number): number {
@@ -575,6 +598,14 @@ export const generateTreeSprites: GenerateTreeSprites = (req: SpriteRequest) => 
   const key = spriteKey(n.set, n.seed, n.size, n.count);
   let promise = bitmapCache.get(key);
   if (!promise) {
+    if (isCustomId(n.set)) {
+      const entry = importedSprites(n.set, n.size, n.count).catch((err: unknown) => {
+        bitmapCache.delete(key);
+        throw err;
+      });
+      bitmapCache.set(key, entry, spriteSetBytes(n.size, n.count));
+      return entry;
+    }
     promise = Promise.all(
       getTreeSpriteData(n).map(async (s) => ({
         canopy: await toImageBitmap(s.canopy),
@@ -589,6 +620,33 @@ export const generateTreeSprites: GenerateTreeSprites = (req: SpriteRequest) => 
   }
   return promise;
 };
+
+/**
+ * Resolve an imported sprite set, degrading to the default family when this
+ * browser has never seen that hash — the same contract `parseProject` and
+ * `textures.ts` use for an unknown id.
+ */
+async function importedSprites(
+  set: SpriteSetId,
+  size: number,
+  count: number,
+): Promise<TreeSprite[]> {
+  try {
+    await awaitPendingRestore();
+    return await resolveImportedSprites(set, size, count);
+  } catch (err) {
+    console.warn(`plan-render: ${String(err)} — falling back to "${FALLBACK_SPRITE_SET_ID}"`);
+    return await Promise.all(
+      getTreeSpriteData({ set: FALLBACK_SPRITE_SET_ID, seed: defaultSpriteSeed(FALLBACK_SPRITE_SET_ID), size, count }).map(
+        async (s) => ({
+          canopy: await toImageBitmap(s.canopy),
+          shadow: await toImageBitmap(s.shadow),
+          radius: s.radius,
+        }),
+      ),
+    );
+  }
+}
 
 export interface SpriteOptions {
   seed?: number;
@@ -616,6 +674,20 @@ export function pickSprite<T>(sprites: readonly T[], seed: number, index: number
   const rng = new Rng((seed ^ Math.imul(index + 1, 0x9e3779b1)) >>> 0);
   return sprites[rng.int(sprites.length)] as T;
 }
+
+/** Sprite-set analogue of `textures.ts#dropCustomTiles`. */
+function dropCustomSprites(): void {
+  for (const cache of [dataCache, bitmapCache] as {
+    entries(): IterableIterator<[string, unknown]>;
+    delete(key: string): boolean;
+  }[]) {
+    for (const [key] of [...cache.entries()]) {
+      if (isCustomId(key)) cache.delete(key);
+    }
+  }
+}
+
+onImportedAssetsChanged(dropCustomSprites);
 
 /** Drop cached sprite sets. */
 export function clearSpriteCache(): void {

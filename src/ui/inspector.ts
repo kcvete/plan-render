@@ -26,6 +26,19 @@
  */
 
 import {
+  deleteImportedSpriteSet,
+  deleteImportedTexture,
+  importSpriteSet,
+  importTexture,
+  importedThumbUrl,
+  importsAreSessionOnly,
+  listImportedSpriteSets,
+  listImportedTextures,
+  loadImportedAssets,
+  onImportedAssetsChanged,
+  previewTile,
+} from '../assets/imported';
+import {
   defaultClip,
   itemAcceptsFill,
   layerRules,
@@ -50,9 +63,12 @@ import type {
   PatternStyle,
   PlanDocument,
   PlanItem,
+  SeamlessMode,
   ShadowStyle,
   SpriteSetId,
+  SpriteSetRef,
   TextureId,
+  TextureRef,
 } from '../types';
 import {
   blendSelect,
@@ -66,10 +82,16 @@ import {
   select,
   slider,
   seedInput,
-  textureSelect,
   wideRow,
+  type Control,
 } from './controls';
-import { clear, el, on } from './dom';
+import { clear, el, icon, on } from './dom';
+import {
+  TEXTURE_IDS,
+  TEXTURE_LABELS,
+  clearTextureThumbCache,
+  textureThumbUrl,
+} from './textureThumbs';
 import type { DeepPartial, Store } from './store';
 
 export interface Inspector {
@@ -88,6 +110,20 @@ const SPRITE_SETS: readonly (readonly [SpriteSetId, string])[] = [
   ['conifer', 'Conifer'],
   ['olive', 'Olive'],
   ['shrub', 'Shrub'],
+];
+
+/**
+ * How `fill.tint` applies `fill.color` over a texture.
+ *
+ * `'palette'` is the default because it is the one that matches the label: it
+ * re-tints every texel around the tile's own base colour, so pulling a ground
+ * texture towards white actually lightens it. `'hue'` is the original
+ * luminance-preserving composite, kept because the shipped presets were tuned
+ * against it.
+ */
+const TINT_MODES: readonly (readonly ['palette' | 'hue', string])[] = [
+  ['palette', 'Re-tint (palette)'],
+  ['hue', 'Recolour (hue)'],
 ];
 
 const FILL_OVERRIDES: readonly (readonly [FillOverride, string])[] = [
@@ -115,6 +151,466 @@ const MATCH_KINDS: readonly (readonly ['any' | 'fill' | 'stroke', string])[] = [
   ['fill', 'Filled items'],
   ['stroke', 'Stroked items'],
 ];
+
+/* ------------------------------------------------------------------ */
+/* Imported textures and sprite sets                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The pickers below are the whole user-facing surface of
+ * `src/assets/imported.ts`: an `+ Import…` entry at the bottom of the texture
+ * dropdown (also fed by dropping a file straight onto the picker), a small
+ * dialog that previews the tile 2 × 2 before committing, and the imported
+ * entries themselves — thumbnail, name, delete — listed under the built-ins.
+ *
+ * They deliberately do not extend `controls.ts#textureSelect`: that control is a
+ * pure value widget, and folding an asynchronous import, a modal and a delete
+ * confirmation into it would make every other caller pay for them.
+ */
+
+const SEAMLESS_MODES: readonly (readonly [SeamlessMode, string])[] = [
+  ['blend', 'Blend seams'],
+  ['mirror', 'Mirror'],
+  ['none', 'Use as-is'],
+];
+
+const SEAMLESS_HINTS: Record<SeamlessMode, string> = {
+  blend:
+    'Offsets the image by half a tile so the wrap is exact, then heals the seam that lands in the middle.',
+  mirror: 'Mirrors the image into four quadrants. Always seamless, but visibly symmetric.',
+  none: 'Use the image exactly as uploaded — right for art that already tiles.',
+};
+
+/** A dismissable modal card. Returns its close function. */
+function modal(title: string, body: HTMLElement, foot: HTMLElement): () => void {
+  const card = el(
+    'div',
+    { class: 'pr-modal' },
+    el('div', { class: 'pr-modal-head', text: title }),
+    el('div', { class: 'pr-modal-body' }, body),
+    el('div', { class: 'pr-modal-foot' }, foot),
+  );
+  const backdrop = el('div', { class: 'pr-modal-backdrop' }, card);
+  const offKey = on(document.body, 'keydown', (ev) => {
+    if (ev.key === 'Escape') close();
+  });
+  function close(): void {
+    offKey();
+    backdrop.remove();
+  }
+  on(backdrop, 'click', (ev) => {
+    if (ev.target === backdrop) close();
+  });
+  document.body.appendChild(backdrop);
+  return close;
+}
+
+function modalButton(label: string, primary: boolean, onClick: () => void): HTMLButtonElement {
+  const btn = el('button', {
+    class: primary ? 'pr-btn pr-btn-primary' : 'pr-btn',
+    attrs: { type: 'button' },
+    text: label,
+  });
+  on(btn, 'click', onClick);
+  return btn;
+}
+
+/** Open the OS file picker. Resolves with `[]` when the user cancels. */
+function pickFiles(multiple: boolean): Promise<File[]> {
+  return new Promise((resolve) => {
+    const input = el('input', {
+      class: 'pr-hidden-file',
+      attrs: { type: 'file', accept: 'image/*', multiple },
+    });
+    document.body.appendChild(input);
+    const done = (files: File[]): void => {
+      input.remove();
+      resolve(files);
+    };
+    on(input, 'change', () => done(input.files ? [...input.files] : []));
+    on(input as EventTarget, 'cancel', () => done([]));
+    input.click();
+  });
+}
+
+function imageFilesOf(transfer: DataTransfer | null): File[] {
+  if (!transfer) return [];
+  return [...transfer.files].filter((f) => f.type.startsWith('image/'));
+}
+
+function baseName(file: File): string {
+  return file.name.replace(/\.[a-z0-9]+$/i, '') || file.name;
+}
+
+/**
+ * The texture import dialog: name, seamless mode, and the candidate tile drawn
+ * 2 × 2 so a seam has somewhere to show itself.
+ */
+function openTextureImport(file: File, onDone: (ref: TextureRef) => void): void {
+  let mode: SeamlessMode = 'blend';
+  let token = 0;
+
+  const preview = el('div', { class: 'pr-tile-preview' });
+  const hint = el('p', { class: 'pr-hint', text: SEAMLESS_HINTS.blend });
+  const status = el('p', { class: 'pr-hint', text: 'Preparing…' });
+  const nameInput = el('input', {
+    class: 'pr-text',
+    attrs: { type: 'text', value: baseName(file), spellcheck: 'false' },
+  });
+  const modeSelect = select(SEAMLESS_MODES, mode, (v) => {
+    mode = v;
+    hint.textContent = SEAMLESS_HINTS[v];
+    void repaint();
+  });
+
+  async function repaint(): Promise<void> {
+    const mine = ++token;
+    status.textContent = 'Preparing…';
+    try {
+      const url = await previewTile(file, mode, 256);
+      if (mine !== token) return;
+      preview.style.backgroundImage = `url(${url})`;
+      status.textContent = 'Shown tiled 2 × 2 — look along the middle lines.';
+    } catch (err) {
+      if (mine !== token) return;
+      status.textContent = `Could not read this image: ${String(err)}`;
+    }
+  }
+  void repaint();
+
+  const body = el('div', {}, preview, status, row('Name', nameInput), row('Tiling', modeSelect.el), hint);
+  if (importsAreSessionOnly()) {
+    body.appendChild(
+      el('p', {
+        class: 'pr-hint',
+        text: 'This browser is not letting the page store data — the import will last only until you reload.',
+        style: { color: 'var(--pr-danger)' },
+      }),
+    );
+  }
+  const importBtn = modalButton('Import', true, () => {
+    importBtn.disabled = true;
+    importBtn.textContent = 'Importing…';
+    void importTexture(file, { name: nameInput.value, seamless: mode })
+      .then((ref) => {
+        close();
+        onDone(ref);
+      })
+      .catch((err: unknown) => {
+        importBtn.disabled = false;
+        importBtn.textContent = 'Import';
+        status.textContent = `Import failed: ${String(err)}`;
+      });
+  });
+  const foot = el(
+    'div',
+    { class: 'pr-modal-actions' },
+    modalButton('Cancel', false, () => close()),
+    importBtn,
+  );
+  const close = modal('Import texture', body, foot);
+}
+
+/** The sprite-set import dialog: name, auto-shadow, and every sprite's preview. */
+function openSpriteImport(files: File[], onDone: (ref: SpriteSetRef) => void): void {
+  let autoShadow = true;
+  const strip = el('div', { class: 'pr-sprite-strip' });
+  for (const file of files) {
+    const url = URL.createObjectURL(file);
+    strip.appendChild(
+      el('span', {
+        class: 'pr-sprite-chip',
+        style: { backgroundImage: `url(${url})` },
+        title: file.name,
+      }),
+    );
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+  const status = el('p', {
+    class: 'pr-hint',
+    text:
+      `${files.length} sprite${files.length === 1 ? '' : 's'} — transparent borders are trimmed` +
+      ' and each canopy radius is measured from its own alpha.',
+  });
+  const nameInput = el('input', {
+    class: 'pr-text',
+    attrs: { type: 'text', value: baseName(files[0] as File), spellcheck: 'false' },
+  });
+  const shadowBox = checkbox('Add a soft ground shadow', autoShadow, (v) => {
+    autoShadow = v;
+  });
+
+  const body = el('div', {}, strip, status, row('Name', nameInput), wideRow(shadowBox.el));
+  const importBtn = modalButton('Import', true, () => {
+    importBtn.disabled = true;
+    importBtn.textContent = 'Importing…';
+    void importSpriteSet(files, { name: nameInput.value, autoShadow })
+      .then((ref) => {
+        close();
+        onDone(ref);
+      })
+      .catch((err: unknown) => {
+        importBtn.disabled = false;
+        importBtn.textContent = 'Import';
+        status.textContent = `Import failed: ${String(err)}`;
+      });
+  });
+  const foot = el(
+    'div',
+    { class: 'pr-modal-actions' },
+    modalButton('Cancel', false, () => close()),
+    importBtn,
+  );
+  const close = modal('Import tree sprites', body, foot);
+}
+
+interface AssetMenuEntry {
+  id: string;
+  label: string;
+  thumb: string | null;
+  swatch?: string;
+  /** Imported entries can be removed; built-ins cannot. */
+  onDelete?: () => void;
+}
+
+/**
+ * Shared dropdown body for the two importable pickers.
+ *
+ * The menu is rebuilt whenever the store changes, so an import that lands while
+ * the menu is open appears in it. The subscription unhooks itself once the
+ * control leaves the document — the inspector rebuilds its whole control tree on
+ * every selection change and has no per-control disposal hook.
+ */
+function assetSelect<T extends string>(opts: {
+  value: T;
+  entries: () => AssetMenuEntry[];
+  importLabel: string;
+  onImport: () => void;
+  onDrop: (files: File[]) => void;
+  onChange: (value: T) => void;
+}): Control<T> {
+  const thumb = el('span', { class: 'pr-tex-thumb' });
+  const name = el('span', { class: 'pr-tex-name' });
+  const button = el(
+    'button',
+    { class: 'pr-tex-button', attrs: { type: 'button' } },
+    thumb,
+    name,
+    icon('chevron', 12),
+  );
+  const menu = el('div', { class: 'pr-tex-menu' });
+  menu.hidden = true;
+  const wrap = el('div', { class: 'pr-tex' }, button, menu);
+
+  let current = opts.value;
+
+  const close = (): void => {
+    menu.hidden = true;
+    wrap.classList.remove('is-open');
+  };
+
+  function paintButton(): void {
+    const entry = opts.entries().find((e) => e.id === current);
+    // Order matters: `background` is a shorthand, so writing it after
+    // `backgroundImage` would erase the image we just set.
+    if (entry?.thumb) {
+      thumb.style.background = '';
+      thumb.style.backgroundImage = `url(${entry.thumb})`;
+    } else {
+      thumb.style.backgroundImage = '';
+      thumb.style.background = entry?.swatch ?? '#3a3f47';
+    }
+    name.textContent = entry?.label ?? current;
+  }
+
+  function markActive(): void {
+    for (const item of menu.querySelectorAll<HTMLElement>('.pr-tex-item')) {
+      item.classList.toggle('is-active', item.dataset.texture === current);
+    }
+  }
+
+  function rebuild(): void {
+    clear(menu);
+    let separated = false;
+    for (const entry of opts.entries()) {
+      if (entry.onDelete && !separated) {
+        separated = true;
+        menu.appendChild(el('div', { class: 'pr-tex-sep', text: 'Imported' }));
+      }
+      const swatch = el('span', {
+        class: 'pr-tex-thumb',
+        style: entry.thumb
+          ? { backgroundImage: `url(${entry.thumb})` }
+          : { background: entry.swatch ?? '#3a3f47' },
+      });
+      const item = el(
+        'button',
+        { class: 'pr-tex-item', attrs: { type: 'button' }, dataset: { texture: entry.id } },
+        swatch,
+        el('span', { class: 'pr-tex-name', text: entry.label }),
+      );
+      on(item, 'click', () => {
+        current = entry.id as T;
+        paintButton();
+        markActive();
+        close();
+        opts.onChange(current);
+      });
+      const remove = entry.onDelete;
+      if (remove) {
+        const del = el('span', {
+          class: 'pr-tex-del',
+          text: '×',
+          title: `Delete “${entry.label}”`,
+        });
+        on(del, 'click', (ev) => {
+          ev.stopPropagation();
+          remove();
+        });
+        item.appendChild(del);
+      }
+      menu.appendChild(item);
+    }
+    const add = el(
+      'button',
+      { class: 'pr-tex-item pr-tex-add', attrs: { type: 'button' } },
+      icon('plus', 14),
+      el('span', { class: 'pr-tex-name', text: opts.importLabel }),
+    );
+    on(add, 'click', () => {
+      close();
+      opts.onImport();
+    });
+    menu.appendChild(add);
+    markActive();
+  }
+
+  on(button, 'click', (ev) => {
+    ev.stopPropagation();
+    menu.hidden = !menu.hidden;
+    wrap.classList.toggle('is-open', !menu.hidden);
+  });
+  on(document.body, 'click', () => close());
+
+  // `stopPropagation` matters as much as `preventDefault`: the app root has its
+  // own drop handler for opening a PDF, and without this an image dropped on the
+  // picker reaches it and comes back as "That was not a PDF".
+  for (const type of ['dragenter', 'dragover'] as const) {
+    on(wrap, type, (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      wrap.classList.add('is-drop');
+    });
+  }
+  on(wrap, 'dragleave', () => wrap.classList.remove('is-drop'));
+  on(wrap, 'drop', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    wrap.classList.remove('is-drop');
+    const files = imageFilesOf(ev.dataTransfer);
+    if (files.length > 0) opts.onDrop(files);
+  });
+
+  const off = onImportedAssetsChanged(() => {
+    if (!wrap.isConnected) {
+      off();
+      return;
+    }
+    rebuild();
+    paintButton();
+  });
+
+  rebuild();
+  paintButton();
+  return {
+    el: wrap,
+    set(v) {
+      current = v;
+      paintButton();
+      markActive();
+    },
+  };
+}
+
+async function confirmDelete(what: string, remove: () => Promise<void>): Promise<void> {
+  const question = `Delete “${what}”? Layers using it fall back to a built-in.`;
+  if (typeof confirm === 'function' && !confirm(question)) return;
+  await remove();
+  clearTextureThumbCache();
+}
+
+/** Texture dropdown with the built-ins, the imports, and `+ Import texture…`. */
+function importableTextureSelect(
+  value: TextureId,
+  onChange: (v: TextureId) => void,
+): Control<TextureId> {
+  const start = (files: File[]): void => {
+    const file = files[0];
+    if (file) {
+      openTextureImport(file, (ref) => {
+        control.set(ref.id);
+        onChange(ref.id);
+      });
+    }
+  };
+  const control = assetSelect<TextureId>({
+    value,
+    importLabel: 'Import texture…',
+    entries: () => [
+      ...TEXTURE_IDS.map((id) => ({
+        id,
+        label: TEXTURE_LABELS[id],
+        thumb: textureThumbUrl(id, 48),
+      })),
+      ...listImportedTextures().map((ref) => ({
+        id: ref.id,
+        label: ref.name,
+        thumb: importedThumbUrl(ref.id),
+        onDelete: () => void confirmDelete(ref.name, () => deleteImportedTexture(ref.id)),
+      })),
+    ],
+    onImport: () => void pickFiles(false).then(start),
+    onDrop: start,
+    onChange,
+  });
+  // The picker is the first thing that needs the store, so it is what triggers
+  // hydration; the subscription inside `assetSelect` repaints when it lands.
+  void loadImportedAssets();
+  return control;
+}
+
+/** Sprite-set dropdown with the built-in families plus imported PNG sets. */
+function importableSpriteSelect(
+  value: SpriteSetId,
+  onChange: (v: SpriteSetId) => void,
+): Control<SpriteSetId> {
+  const start = (files: File[]): void => {
+    if (files.length > 0) {
+      openSpriteImport(files, (ref) => {
+        control.set(ref.id);
+        onChange(ref.id);
+      });
+    }
+  };
+  const control = assetSelect<SpriteSetId>({
+    value,
+    importLabel: 'Import sprites…',
+    entries: () => [
+      ...SPRITE_SETS.map(([id, label]) => ({ id, label, thumb: null, swatch: '#4c6338' })),
+      ...listImportedSpriteSets().map((ref) => ({
+        id: ref.id,
+        label: `${ref.name} (${ref.count})`,
+        thumb: importedThumbUrl(ref.id),
+        onDelete: () => void confirmDelete(ref.name, () => deleteImportedSpriteSet(ref.id)),
+      })),
+    ],
+    onImport: () => void pickFiles(true).then(start),
+    onDrop: start,
+    onChange,
+  });
+  void loadImportedAssets();
+  return control;
+}
 
 /* ------------------------------------------------------------------ */
 /* Colour census                                                       */
@@ -625,8 +1121,8 @@ export function createInspector(store: Store): Inspector {
         patch(v === 'pattern' ? { fill: { mode: v, scale: 1, rotation: 0 } } : { fill: { mode: v } }),
     );
     const fillColor = colorInput(style.fill.color, (v, c) => patch({ fill: { color: v } }, c));
-    const fillTexture = textureSelect(style.fill.textureId, (v) =>
-      patch({ fill: { textureId: v as TextureId } }),
+    const fillTexture = importableTextureSelect(style.fill.textureId, (v) =>
+      patch({ fill: { textureId: v } }),
     );
     const fillScale = slider({
       min: 0.05,
@@ -651,6 +1147,11 @@ export function createInspector(store: Store): Inspector {
       value: style.fill.tint,
       onChange: (v, c) => patch({ fill: { tint: v } }, c),
     });
+    const fillTintMode = select(
+      TINT_MODES,
+      style.fill.tintMode ?? 'palette',
+      (v) => patch({ fill: { tintMode: v } }),
+    );
     const fillOpacity = slider({
       min: 0,
       max: 1,
@@ -675,6 +1176,12 @@ export function createInspector(store: Store): Inspector {
     const scaleRow = row('Scale', fillScale.el);
     const rotationRow = row('Rotation', fillRotation.el);
     const tintRow = row('Tint', fillTint.el, 'How far the texture is pulled towards Colour');
+    const tintModeRow = row(
+      'Tint mode',
+      fillTintMode.el,
+      'Re-tint keeps each texel\u2019s offset from the tile, so tinting towards white lightens; ' +
+        'Recolour only swaps hue and saturation',
+    );
     // Everything below "Fill shapes" is what greys out when the items in scope
     // have nothing fillable — the override itself has to stay reachable.
     const paintGroup = el(
@@ -687,6 +1194,7 @@ export function createInspector(store: Store): Inspector {
       rotationRow,
       tintRow,
       hatch.el,
+      tintModeRow,
       row('Opacity', fillOpacity.el),
       row('Blend', fillBlend.el),
     );
@@ -714,6 +1222,7 @@ export function createInspector(store: Store): Inspector {
       fillScale.set(s.fill.scale);
       fillRotation.set(s.fill.rotation);
       fillTint.set(s.fill.tint);
+      fillTintMode.set(s.fill.tintMode ?? 'palette');
       fillOpacity.set(s.fill.opacity);
       fillBlend.set(s.fill.blend);
       const tex = s.fill.mode === 'texture';
@@ -724,6 +1233,7 @@ export function createInspector(store: Store): Inspector {
       tintRow.hidden = !tex;
       hatch.el.hidden = s.fill.mode !== 'pattern';
       hatch.sync(resolvePattern(s.fill));
+      tintModeRow.hidden = !tex || s.fill.tint <= 0;
       // Nothing on this layer would take a fill, and the override is not
       // opting anything in.
       const inert = census !== null && census.fillableItems === 0 && override === 'source';
@@ -887,7 +1397,7 @@ export function createInspector(store: Store): Inspector {
       style.symbols.mode,
       (v) => patch({ symbols: { mode: v } }),
     );
-    const spriteSet = select(SPRITE_SETS, style.symbols.spriteSet, (v) =>
+    const spriteSet = importableSpriteSelect(style.symbols.spriteSet, (v) =>
       patch({ symbols: { spriteSet: v } }),
     );
     const symScale = slider({
@@ -1195,8 +1705,8 @@ export function createInspector(store: Store): Inspector {
     const color = colorInput(bg.color, (v, c) =>
       store.patchBackground({ color: v }, { continuous: c }),
     );
-    const texture = textureSelect(bg.textureId, (v) =>
-      store.patchBackground({ textureId: v as TextureId }),
+    const texture = importableTextureSelect(bg.textureId, (v) =>
+      store.patchBackground({ textureId: v }),
     );
     const scale = slider({
       min: 0.05,
