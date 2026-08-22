@@ -11,16 +11,25 @@ import {
   BUILTIN_TEXTURE_IDS,
   CLOSE_TOLERANCE_PT,
   DEFAULT_RULE_TOLERANCE,
+  type AnnotationSettings,
   type BackgroundStyle,
   type ClipStyle,
   type ClipTargets,
   type DeepPartial,
+  type LegendCardStyle,
+  type LegendSettings,
+  type NorthArrowSettings,
+  type NorthArrowStyle,
+  type PageSize,
+  type PlanScale,
+  type ScaleBarSettings,
   type EffectStyle,
   type FillOverride,
   type FillStyle,
   type LayerRule,
   type LayerStyle,
   type PatternStyle,
+  type LegendEntry,
   type PlanDocument,
   type PlanItem,
   type PlanLayer,
@@ -202,6 +211,166 @@ export function defaultClip(): ClipStyle {
     },
   };
 }
+/* Annotations                                                         */
+/* ------------------------------------------------------------------ */
+
+/** The page a set of annotation defaults is laid out for. */
+export const DEFAULT_ANNOTATION_PAGE: PageSize = { width: 3370, height: 2384, rotation: 0 };
+
+/**
+ * Plan scale used when the drawing does not say. 1:500 is the site-plan default
+ * this tool was built against; {@link PlanScale.detected} records that it is a
+ * guess, and the Page tab says so.
+ */
+export const DEFAULT_SCALE_DENOMINATOR = 500;
+
+/** `M 1 : 500`, `M1:200`, `M 1:1000` — the label CAD writes the scale as. */
+const SCALE_LABEL = /\bM\s*1\s*:\s*(\d{1,6})\b/i;
+
+/**
+ * The drawing's plan scale, read out of its own text.
+ *
+ * The sample carries one 40 pt `"M 1 : 500"` run in the bottom-left corner, and
+ * that string is the only place the file records the thing a scale bar cannot
+ * be drawn without. Largest label wins when a drawing carries several — the
+ * title-block one is set bigger than any note.
+ */
+export function detectPlanScale(doc: PlanDocument): PlanScale | null {
+  let best: { denominator: number; size: number } | null = null;
+  for (const item of doc.items) {
+    if (item.kind !== 'text' || !item.text) continue;
+    const match = SCALE_LABEL.exec(item.text.str);
+    if (!match) continue;
+    const denominator = Number(match[1]);
+    if (!Number.isFinite(denominator) || denominator <= 0) continue;
+    if (!best || item.text.fontSize > best.size) {
+      best = { denominator, size: item.text.fontSize };
+    }
+  }
+  return best ? { denominator: best.denominator, detected: true } : null;
+}
+
+/** The project's scale, with the documented fallback. */
+export function planScale(project: Project): PlanScale {
+  const raw = project.scale;
+  if (!raw || !Number.isFinite(raw.denominator) || raw.denominator <= 0) {
+    return { denominator: DEFAULT_SCALE_DENOMINATOR, detected: false };
+  }
+  return raw;
+}
+
+/**
+ * Ground metres one page point covers.
+ *
+ * `1 pt = 25.4/72 mm` of paper; at 1:`denominator` that is
+ * `denominator × 25.4/72` mm on the ground. At 1:500 a point is 0.176 m, so the
+ * sample's 3370 pt page is 594 m wide.
+ */
+export function metresPerPoint(scale: PlanScale | number): number {
+  const denominator = typeof scale === 'number' ? scale : scale.denominator;
+  return (Math.max(1e-6, denominator) * 25.4) / 72 / 1000;
+}
+
+export function defaultNorthArrow(page: PageSize = DEFAULT_ANNOTATION_PAGE): NorthArrowSettings {
+  const size = Math.max(24, Math.min(page.width, page.height) * 0.075);
+  return {
+    enabled: false,
+    style: 'needle',
+    // Bottom-centre-right: on the sample sheet that is clear paper below the
+    // site, where the legend and scale bar down the left margin cannot reach.
+    x: page.width * 0.74,
+    y: page.height * 0.925,
+    size,
+    rotation: 0,
+    color: '#2f3630',
+    accent: '#ffffff',
+    opacity: 1,
+    label: 'N',
+  };
+}
+
+export function defaultScaleBar(page: PageSize = DEFAULT_ANNOTATION_PAGE): ScaleBarSettings {
+  return {
+    enabled: false,
+    x: page.width * 0.033,
+    y: page.height * 0.889,
+    length: Math.max(60, page.width * 0.15),
+    height: Math.max(4, page.height * 0.0075),
+    segments: 4,
+    color: '#2f3630',
+    altColor: '#ffffff',
+    fontSize: Math.max(6, page.height * 0.0105),
+    opacity: 1,
+    showRatio: true,
+  };
+}
+
+export function defaultLegendCard(): LegendCardStyle {
+  return {
+    enabled: true,
+    color: '#ffffff',
+    opacity: 0.82,
+    padding: 14,
+    radius: 8,
+    borderColor: '#b9bfb2',
+    borderWidth: 0.8,
+  };
+}
+
+export function defaultLegend(page: PageSize = DEFAULT_ANNOTATION_PAGE): LegendSettings {
+  return {
+    enabled: false,
+    x: page.width * 0.033,
+    y: page.height * 0.713,
+    columns: 2,
+    columnWidth: Math.max(90, page.width * 0.077),
+    rowHeight: Math.max(10, page.height * 0.0113),
+    swatchWidth: Math.max(12, page.width * 0.0104),
+    swatchHeight: Math.max(8, page.height * 0.0084),
+    fontSize: Math.max(6, page.height * 0.0055),
+    color: '#2f3630',
+    opacity: 1,
+    title: 'Legend',
+    card: defaultLegendCard(),
+    labels: {},
+    hidden: [],
+  };
+}
+
+export function defaultAnnotations(page: PageSize = DEFAULT_ANNOTATION_PAGE): AnnotationSettings {
+  return {
+    north: defaultNorthArrow(page),
+    scaleBar: defaultScaleBar(page),
+    legend: defaultLegend(page),
+  };
+}
+
+/**
+ * The project's annotation settings, with every missing field defaulted for
+ * `page`.
+ *
+ * `Project.annotations` is additive, so a preset written before annotations
+ * existed — or one that only names `north.enabled` — still has to produce a
+ * complete, page-sized set. Every consumer (renderer, PDF, DXF, inspector) goes
+ * through here so they cannot disagree about a default.
+ */
+export function resolveAnnotations(
+  project: Project,
+  page: PageSize = DEFAULT_ANNOTATION_PAGE,
+): AnnotationSettings {
+  const base = defaultAnnotations(page);
+  if (!project.annotations) return base;
+  const merged = mergeStyle(base, project.annotations as DeepPartial<AnnotationSettings>);
+  return {
+    north: merged.north,
+    scaleBar: merged.scaleBar,
+    legend: {
+      ...merged.legend,
+      labels: { ...(merged.legend.labels ?? {}) },
+      hidden: [...(merged.legend.hidden ?? [])],
+    },
+  };
+}
 
 /** `clip.fillOverride`, with the documented default (`'closed'`, not `'source'`). */
 export function resolveClipFillOverride(clip: ClipStyle): FillOverride {
@@ -318,6 +487,55 @@ export function normalizeClip(raw: unknown): ClipStyle | undefined {
   if (typeof merged.ruleId !== 'string' || !merged.ruleId) delete clip.ruleId;
   return clip;
 }
+/** Validate + copy an `annotations` block coming from a preset or a JSON file. */
+export function normalizeAnnotations(
+  raw: unknown,
+  page: PageSize = DEFAULT_ANNOTATION_PAGE,
+): AnnotationSettings {
+  const base = defaultAnnotations(page);
+  if (!isPlainObject(raw)) return base;
+  const merged = mergeStyle(base, raw as DeepPartial<AnnotationSettings>);
+  const labels: Record<string, string> = {};
+  for (const [k, v] of Object.entries(merged.legend.labels ?? {})) {
+    if (typeof v === 'string') labels[k] = v;
+  }
+  const hidden = Array.isArray(merged.legend.hidden)
+    ? merged.legend.hidden.filter((v): v is string => typeof v === 'string')
+    : [];
+  return {
+    north: { ...merged.north, style: normalizeNorthStyle(merged.north.style) },
+    scaleBar: { ...merged.scaleBar, segments: clampInt(merged.scaleBar.segments, 1, 20, 4) },
+    legend: { ...merged.legend, columns: clampInt(merged.legend.columns, 1, 6, 1), labels, hidden },
+  };
+}
+
+const NORTH_STYLES: readonly NorthArrowStyle[] = [
+  'needle',
+  'compass',
+  'triangle',
+  'arrow',
+  'star',
+];
+
+function normalizeNorthStyle(raw: unknown): NorthArrowStyle {
+  return NORTH_STYLES.includes(raw as NorthArrowStyle) ? (raw as NorthArrowStyle) : 'needle';
+}
+
+function clampInt(value: unknown, lo: number, hi: number, fallback: number): number {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+/** Most recent first, de-duplicated, capped. */
+export const MAX_RECENT_COLORS = 12;
+
+export function pushRecentColor(list: readonly string[] | undefined, color: string): string[] {
+  const hex = color.trim().toLowerCase();
+  if (!/^#[0-9a-f]{6}$/.test(hex)) return [...(list ?? [])];
+  const out = [hex, ...(list ?? []).filter((c) => c.toLowerCase() !== hex)];
+  return out.slice(0, MAX_RECENT_COLORS);
+}
 
 /** A project that reproduces the PDF as-is: source colours, no effects. */
 export function createProject(doc: PlanDocument, name = 'Untitled'): Project {
@@ -335,6 +553,12 @@ export function createProject(doc: PlanDocument, name = 'Untitled'): Project {
     order: doc.layers.map((l) => l.id),
     post: defaultPost(),
     layerNames: layerNameMap(doc),
+    annotations: defaultAnnotations(doc.pageSize),
+    scale: detectPlanScale(doc) ?? {
+      denominator: DEFAULT_SCALE_DENOMINATOR,
+      detected: false,
+    },
+    recentColors: [],
   };
 }
 
@@ -368,6 +592,11 @@ export interface Preset {
    * loaded document.
    */
   clip?: DeepPartial<ClipStyle>;
+  /**
+   * North arrow / scale bar / legend, merged over the page-sized defaults.
+   * A preset only names what it turns on — positions default to the page.
+   */
+  annotations?: DeepPartial<AnnotationSettings>;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -711,6 +940,91 @@ export function itemAcceptsFill(item: PlanItem, override: FillOverride): boolean
   return pathEnclosesArea(item.path, override === 'closed' ? CLOSE_TOLERANCE_PT : 1e-3);
 }
 
+/* ------------------------------------------------------------------ */
+/* Legend entries                                                      */
+/* ------------------------------------------------------------------ */
+
+/** Does this pass put anything on the page worth a legend row? */
+function passPaints(style: LayerStyle): boolean {
+  if (!style.visible || style.opacity <= 0) return false;
+  return style.fill.mode !== 'none' || style.stroke.enabled || style.symbols.mode !== 'none';
+}
+
+/**
+ * `doc → "layerId|rulesKey" → item counts per pass`.
+ *
+ * Deciding whether a rule's pass is empty means matching every item on the
+ * layer — 44k of them on `skica hatchi`. The answer depends only on the rule
+ * *matches*, never on their styles, so it survives a slider drag; without this
+ * memo the legend would re-scan the document on every edit.
+ */
+const passCountCache = new WeakMap<PlanDocument, Map<string, Map<string, number>>>();
+
+function passCounts(doc: PlanDocument, layerId: string, style: LayerStyle): Map<string, number> {
+  const rules = layerRules(style);
+  const key = `${layerId}|${JSON.stringify(rules.map((r) => [r.id, r.match]))}`;
+  let byKey = passCountCache.get(doc);
+  if (!byKey) {
+    byKey = new Map();
+    passCountCache.set(doc, byKey);
+  }
+  const hit = byKey.get(key);
+  if (hit) return hit;
+
+  const counts = new Map<string, number>();
+  counts.set('', 0);
+  for (const rule of rules) counts.set(rule.id, 0);
+  for (const item of doc.items) {
+    if (item.layerId !== layerId) continue;
+    let claimed: string | null = null;
+    for (const rule of rules) {
+      if (matchesRule(item, rule.match)) {
+        claimed = rule.id;
+        break;
+      }
+    }
+    const k = claimed ?? '';
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  byKey.set(key, counts);
+  return counts;
+}
+
+/**
+ * One row per visible layer / colour rule that actually paints, in paint order
+ * (back to front — ground first, buildings last, which is how a plan reads).
+ */
+export function legendEntries(doc: PlanDocument, project: Project): LegendEntry[] {
+  const settings = resolveAnnotations(project, doc.pageSize).legend;
+  const hidden = new Set(settings.hidden);
+  const out: LegendEntry[] = [];
+  for (const layerId of paintOrder(doc, project)) {
+    const layer = doc.layerById.get(layerId);
+    if (!layer || layer.itemCount === 0) continue;
+    const style = styleFor(project, layerId);
+    if (!style.visible || style.opacity <= 0) continue;
+    const rules = layerRules(style);
+    const counts = passCounts(doc, layerId, style);
+
+    const push = (key: string, ruleId: string | null, name: string, s: LayerStyle): void => {
+      if (hidden.has(key) || !passPaints(s)) return;
+      out.push({ key, layerId, ruleId, name, label: settings.labels[key] ?? name, style: s });
+    };
+
+    if (rules.length === 0) {
+      if ((counts.get('') ?? 0) > 0) push(layerId, null, layer.name, style);
+      continue;
+    }
+    if ((counts.get('') ?? 0) > 0) push(layerId, null, layer.name, { ...style, rules: [] });
+    for (const rule of rules) {
+      if ((counts.get(rule.id) ?? 0) === 0) continue;
+      push(`${layerId}|#${rule.id}`, rule.id, rule.name, ruleLayerStyle(style, rule));
+    }
+  }
+  return out;
+}
+
+
 /** Turn a name-keyed {@link Preset} into a concrete id-keyed {@link Project}. */
 export function applyPreset(doc: PlanDocument, preset: Preset): Project {
   const project = createProject(doc, preset.name);
@@ -731,6 +1045,13 @@ export function applyPreset(doc: PlanDocument, preset: Preset): Project {
 
   project.background = mergeStyle(project.background, preset.background);
   project.post = mergeStyle(project.post, preset.post);
+  // A preset is a module-level constant; `normalizeAnnotations` deep-copies the
+  // legend's `labels` / `hidden` containers so editing one project cannot write
+  // back into it.
+  project.annotations = normalizeAnnotations(
+    mergeStyle(defaultAnnotations(doc.pageSize), preset.annotations),
+    doc.pageSize,
+  );
 
   if (preset.clip) {
     // A preset is a module-level constant, so this has to come back as owned
@@ -934,6 +1255,9 @@ export function parseProject(json: string): Project {
   // way into IndexedDB by the time the first frame asks for them.
   if (assets) assetRestorer?.(assets);
 
+  const rawScale = (p.scale ?? null) as PlanScale | null;
+  const denominator = Number(rawScale?.denominator);
+
   const project: Project = {
     version: 1,
     name: typeof p.name === 'string' ? p.name : 'Imported',
@@ -943,6 +1267,18 @@ export function parseProject(json: string): Project {
     post: mergeStyle(defaultPost(), (p.post ?? undefined) as DeepPartial<PostStyle>),
     layerNames,
     ...(assets ? { assets } : {}),
+    // Left `undefined` when the file has none: positions are absolute page pt,
+    // and `resolveAnnotations` defaults them against the *loaded* page, which
+    // the importer does not know here.
+    annotations: p.annotations ? normalizeAnnotations(p.annotations) : undefined,
+    scale: Number.isFinite(denominator) && denominator > 0
+      ? { denominator, detected: rawScale?.detected === true }
+      : undefined,
+    recentColors: Array.isArray(p.recentColors)
+      ? p.recentColors
+          .filter((c): c is string => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c))
+          .slice(0, MAX_RECENT_COLORS)
+      : [],
   };
   const clip = normalizeClip(p.clip);
   if (clip) project.clip = clip;

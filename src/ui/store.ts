@@ -27,8 +27,9 @@
  * dpi — is intentionally not recorded: `setView` and friends never touch it.
  */
 
-import { defaultClip, mergeStyle, styleFor } from '../core/project';
+import { defaultClip, mergeStyle, resolveAnnotations, styleFor } from '../core/project';
 import type {
+  AnnotationSettings,
   BackgroundStyle,
   ClipStyle,
   LayerStyle,
@@ -431,6 +432,37 @@ export class Store {
     this.state = { ...this.state, project: next };
     this.emit('project');
     this.schedule(opts.continuous === true);
+  }
+
+  /**
+   * Apply a deep patch to the project's annotations (north arrow, scale bar,
+   * legend).
+   *
+   * `Project.annotations` is optional and its defaults depend on the page size,
+   * so the patch is merged over `resolveAnnotations(project, page)` rather than
+   * over whatever half-set the project happens to carry.
+   */
+  patchAnnotations(
+    patch: DeepPartial<AnnotationSettings>,
+    opts: { continuous?: boolean } = {},
+  ): void {
+    const project = this.state.project;
+    if (!project) return;
+    const base = resolveAnnotations(project, this.state.doc?.pageSize);
+    const next: Project = { ...project, annotations: mergeStyle(base, patch) };
+    this.state = { ...this.state, project: next };
+    this.emit('project');
+    this.schedule(opts.continuous === true);
+  }
+
+  /** Set the plan-scale denominator (`500` for M 1:500). Clears "auto-detected". */
+  setScaleDenominator(denominator: number): void {
+    const project = this.state.project;
+    if (!project || !Number.isFinite(denominator) || denominator <= 0) return;
+    const next: Project = { ...project, scale: { denominator, detected: false } };
+    this.state = { ...this.state, project: next };
+    this.emit('project');
+    this.schedule(false);
   }
 
   patchPost(patch: DeepPartial<PostStyle>, opts: { continuous?: boolean } = {}): void {

@@ -92,6 +92,8 @@ import {
   clearTextureThumbCache,
   textureThumbUrl,
 } from './textureThumbs';
+import { createAnnotationPanel, type AnnotationPanel } from './pageTab';
+import { installPaletteSource } from './palette';
 import type { DeepPartial, Store } from './store';
 
 export interface Inspector {
@@ -697,6 +699,10 @@ function layerCensus(doc: PlanDocument, layerId: string): ColorCensus {
 /* ------------------------------------------------------------------ */
 
 export function createInspector(store: Store): Inspector {
+  // Every `colorInput` in the app — here, in the rule cards, in the top bar —
+  // reads the document palette and the project's recent colours from this one
+  // ambient source. See `src/ui/palette.ts` for why it is not a parameter.
+  const offPalette = installPaletteSource(store);
   const body = el('div', { class: 'pr-panel-body pr-inspector' });
   const title = el('h2', { text: 'Style' });
   const subtitle = el('span', { class: 'pr-hint' });
@@ -723,6 +729,8 @@ export function createInspector(store: Store): Inspector {
   let pageSyncers: (() => void)[] = [];
   let builtFor: string | null = null;
   let builtTab: 'layer' | 'page' | null = null;
+  /** The Page tab's annotation block, alive only while that tab is built. */
+  let annotations: AnnotationPanel | null = null;
   /** Rule ids + matches the current tree was built for — see {@link sync}. */
   let builtRules = '';
   /** Card to open on the next rebuild (the rule the user just created). */
@@ -737,6 +745,8 @@ export function createInspector(store: Store): Inspector {
   function rebuild(): void {
     const state = store.get();
     clear(body);
+    annotations?.destroy();
+    annotations = null;
     syncers = [];
     pageSyncers = [];
     builtFor = state.selectedLayerId;
@@ -745,7 +755,7 @@ export function createInspector(store: Store): Inspector {
 
     if (state.tab === 'page') {
       title.textContent = 'Page';
-      subtitle.textContent = 'background & grade';
+      subtitle.textContent = 'background, grade & annotations';
       builtRules = '';
       buildPage();
       return;
@@ -1816,6 +1826,14 @@ export function createInspector(store: Store): Inspector {
     pageSyncers[pageSyncers.length - 1]();
 
     buildClipSection();
+
+    // Plan scale, north arrow, scale bar and legend. Its own module: the legend
+    // row list rebuilds on its own schedule (see `src/ui/pageTab.ts`).
+    const panel = createAnnotationPanel(store);
+    annotations = panel;
+    for (const node of panel.els) body.appendChild(node);
+    pageSyncers.push(() => panel.sync());
+    panel.sync();
   }
 
   /**
@@ -2002,6 +2020,9 @@ export function createInspector(store: Store): Inspector {
     sync,
     destroy() {
       off();
+      offPalette();
+      annotations?.destroy();
+      annotations = null;
     },
   };
 }

@@ -780,6 +780,24 @@ export interface Project {
    * `src/assets/imported.ts#restoreProjectAssets`).
    */
   assets?: ProjectAssets;
+  /**
+   * Additive: the presentation furniture drawn on top of the plan — north
+   * arrow, scale bar, legend. Unset reads as {@link defaultAnnotations} for the
+   * page (an older preset simply has none), so every consumer must go through
+   * `resolveAnnotations(project, pageSize)` rather than reading this directly.
+   */
+  annotations?: AnnotationSettings;
+  /**
+   * Additive: the drawing's plan scale. Auto-detected from a `M 1 : 500` label
+   * in the extracted text when the project is created; without it the scale bar
+   * has no idea how many metres a page point is worth.
+   */
+  scale?: PlanScale;
+  /**
+   * Additive: `#rrggbb` values the user picked recently, most recent first.
+   * Offered next to the document's own palette on every colour control.
+   */
+  recentColors?: string[];
 }
 
 /** One imported texture, inlined into a project file. */
@@ -808,6 +826,134 @@ export interface EmbeddedSpriteSet {
 export interface ProjectAssets {
   textures: EmbeddedTexture[];
   spriteSets: EmbeddedSpriteSet[];
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Annotations (drawn by src/engine/annotations.ts)                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Plan scale, as the drawing's own ratio denominator.
+ *
+ * A page point is 25.4/72 mm of paper, so at 1:`denominator` one page point is
+ * `denominator × 25.4/72 ÷ 1000` metres on the ground — the only number that
+ * makes a scale bar mean anything. See `metresPerPoint()`.
+ */
+export interface PlanScale {
+  /** `500` for M 1:500. */
+  denominator: number;
+  /** True when it was read out of the drawing rather than typed by the user. */
+  detected?: boolean;
+}
+
+/** North-arrow shapes. All are drawn from vector primitives, at any dpi. */
+export type NorthArrowStyle = 'needle' | 'compass' | 'triangle' | 'arrow' | 'star';
+
+export interface NorthArrowSettings {
+  enabled: boolean;
+  style: NorthArrowStyle;
+  /** Centre of the symbol, page pt. */
+  x: number;
+  y: number;
+  /** Overall height, page pt. */
+  size: number;
+  /** Degrees clockwise. 0 points up the page. */
+  rotation: number;
+  /** The "north" ink. */
+  color: string;
+  /** The south half / dial face. */
+  accent: string;
+  opacity: number;
+  /** Letter at the tip. Empty hides it. */
+  label: string;
+}
+
+export interface ScaleBarSettings {
+  enabled: boolean;
+  /** Left end of the bar, page pt. */
+  x: number;
+  /** Top of the bar, page pt. */
+  y: number;
+  /**
+   * Target bar length in page pt. The drawn bar snaps *down* to the nearest
+   * round ground distance (1/2/5 × 10ⁿ metres), so the labels stay readable.
+   */
+  length: number;
+  /** Bar thickness, page pt. */
+  height: number;
+  /** Alternating black/white blocks. */
+  segments: number;
+  color: string;
+  altColor: string;
+  /** Label height, page pt. */
+  fontSize: number;
+  opacity: number;
+  /** Print `M 1:500` above the bar. */
+  showRatio: boolean;
+}
+
+/** The card painted behind a legend so it survives the ground texture. */
+export interface LegendCardStyle {
+  enabled: boolean;
+  color: string;
+  opacity: number;
+  /** Page pt of padding between the card edge and the content. */
+  padding: number;
+  radius: number;
+  borderColor: string;
+  borderWidth: number;
+}
+
+export interface LegendSettings {
+  enabled: boolean;
+  /** Top-left of the card, page pt. */
+  x: number;
+  y: number;
+  columns: number;
+  /** Width of one column, page pt. */
+  columnWidth: number;
+  /** Height of one row, page pt. */
+  rowHeight: number;
+  swatchWidth: number;
+  swatchHeight: number;
+  fontSize: number;
+  color: string;
+  opacity: number;
+  /** Heading; empty hides it. */
+  title: string;
+  card: LegendCardStyle;
+  /**
+   * Entry key → replacement label. The key is a layer id for a layer's base
+   * pass and `layerId|#ruleId` for one of its colour sub-rules — the same key
+   * the renderer uses for a pass.
+   */
+  labels: Record<string, string>;
+  /** Entry keys the user switched off. */
+  hidden: string[];
+}
+
+export interface AnnotationSettings {
+  north: NorthArrowSettings;
+  scaleBar: ScaleBarSettings;
+  legend: LegendSettings;
+}
+
+/**
+ * One legend row: a paint pass of the project, and the label it goes out under.
+ * Produced by `legendEntries()` in src/core/project.ts.
+ */
+export interface LegendEntry {
+  /** `layerId`, or `layerId|#ruleId` — the renderer's own pass key. */
+  key: string;
+  layerId: string;
+  ruleId: string | null;
+  /** The layer's or rule's own name. */
+  name: string;
+  /** `name`, or the user's override from {@link LegendSettings.labels}. */
+  label: string;
+  /** The style that pass paints with. */
+  style: LayerStyle;
 }
 
 export interface PostStyle {

@@ -70,6 +70,11 @@ import {
   tintTexture,
   type TintMode,
 } from './assets';
+import {
+  annotationShapes,
+  drawAnnotations,
+  swatchAssetsFromPasses,
+} from './annotations';
 import { type BackgroundPaint, paintBackground, paintGlobalOverlay } from './background';
 import { type BlurBackend, createBlurBackend } from './blur';
 import {
@@ -284,6 +289,12 @@ export interface InteractiveRenderOptions extends RenderOptions {
   transparent?: boolean;
   /** Skip the page-wide grain + vignette overlay (same caller). */
   skipOverlay?: boolean;
+  /**
+   * Skip the annotation pass. Every render that is *part of* a page — a layer
+   * raster for an export, the background sheet — must set this, or the north
+   * arrow would be baked into each of them as well as drawn on the page.
+   */
+  skipAnnotations?: boolean;
 }
 
 /** What a single `renderTileInto` call is allowed to paint. */
@@ -292,6 +303,12 @@ export interface TilePaintFlags {
   transparent?: boolean;
   /** Skip the global grain + vignette overlay. */
   skipOverlay?: boolean;
+  /**
+   * Skip the north arrow / scale bar / legend pass. Set by the layered-PDF
+   * export, which writes those as their own vector optional-content group
+   * rather than baking them into a layer raster.
+   */
+  skipAnnotations?: boolean;
 }
 
 export interface Prepared {
@@ -844,6 +861,7 @@ export class PlanRenderer implements Renderer {
       target: undefined,
       transparent: true,
       skipOverlay: true,
+      skipAnnotations: true,
     });
   }
 
@@ -873,6 +891,7 @@ export class PlanRenderer implements Renderer {
     const flags: TilePaintFlags = {
       transparent: options.transparent === true,
       skipOverlay: options.skipOverlay === true,
+      skipAnnotations: options.skipAnnotations === true,
     };
 
     const tPrep = now();
@@ -1522,6 +1541,22 @@ export class PlanRenderer implements Renderer {
     applyPost(ctx, project.post, geom.width, geom.height);
     resetCtx(ctx);
     profile.postMs = now() - tPost;
+
+    // Annotations are the last pass, *after* the grade: the north arrow, the
+    // scale bar and the legend are page furniture printed on top of the render,
+    // not part of the image being graded. They draw in page pt from `geom`, so
+    // an export tile lands them exactly where an untiled render does.
+    if (!flags.skipAnnotations) {
+      drawAnnotations(ctx, annotationShapes(this.doc, project), {
+        scale: geom.scale,
+        viewportX: geom.viewportX,
+        viewportY: geom.viewportY,
+        originX: geom.originX,
+        originY: geom.originY,
+        assets: swatchAssetsFromPasses(prepared.layers),
+      });
+      resetCtx(ctx);
+    }
     profile.totalMs = now() - tStart;
     this.lastProfile = profile;
   }

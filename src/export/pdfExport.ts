@@ -77,6 +77,16 @@ import {
   soloProject,
   type PlanRenderer,
 } from '../engine';
+import {
+  buildAnnotations,
+  loadSwatchAssets,
+  renderSwatchCanvas,
+  swatchFallbackColor,
+  swatchIsFlat,
+  type AnnotShape,
+  type AnnotSwatch,
+  type SwatchAssets,
+} from '../engine/annotations';
 import type {
   BlendMode,
   EffectStyle,
@@ -124,6 +134,11 @@ export interface PdfExportOptions {
   /** Title recorded in the document info dictionary. */
   title?: string;
 }
+
+/** Name of the optional-content group the annotations are written into. */
+export const ANNOTATION_LAYER_NAME = 'Annotations';
+/** Its synthetic id in {@link PdfExportReport.layers} — no OCG in the source has it. */
+export const ANNOTATION_LAYER_ID = '__annotations__';
 
 export type LayerMode = 'vector' | 'hybrid' | 'raster';
 
@@ -227,6 +242,9 @@ export async function exportLayeredPdfReport(
     const result = await renderer.render(hideAllLayers(project), {
       dpi: scale * 72,
       signal: options.signal,
+      // The annotations get their own OCG below; baking them into the opaque
+      // background sheet would print them twice and make them un-hideable.
+      skipAnnotations: true,
     });
     const ref = addOpaqueImage(pdf, result.canvas, options.jpegQuality ?? 0.86);
     if (ref) {
@@ -395,6 +413,83 @@ export async function exportLayeredPdfReport(
       vectorRuns,
       rasterPixels,
     });
+  }
+
+  /* ---- annotations --------------------------------------------------- */
+  // North arrow, scale bar and legend, in their own optional-content group so a
+  // CAD user can switch the presentation furniture off and keep the drawing.
+  // Everything but the legend chips is live vector; a chip that shows a
+  // procedural texture or a tree sprite goes out as a small raster, and a flat
+  // one as a plain rectangle.
+  const annotations = buildAnnotations(doc, project);
+  const annotationShapeList: AnnotShape[] = [
+    ...annotations.legend,
+    ...annotations.scaleBar,
+    ...annotations.north,
+  ];
+  let annotationRuns = 0;
+  if (annotationShapeList.length > 0) {
+    throwIfAborted(options.signal);
+    const swatchAssets: SwatchAssets = await loadSwatchAssets(
+      annotations.entries.filter((e) => !swatchIsFlat(e)),
+      Math.max(2, dpi / 72),
+    );
+    const localXObjects = new Map<string, PDFRef>();
+    const localGs = new ExtGStates(ctx);
+    let swatchSeq = 0;
+    const content = emitAnnotations(annotationShapeList, {
+      gs: localGs,
+      font: fonts.sans,
+      fontRes: FONT_RES.sans,
+      addSwatch(swatch) {
+        if (swatchIsFlat(swatch.entry)) return null;
+        const canvas = renderSwatchCanvas(swatch, swatchAssets, Math.max(4, dpi / 24));
+        if (!canvas) return null;
+        const ref = addAlphaImage(pdf, canvas);
+        if (!ref) return null;
+        const name = `Sw${swatchSeq++}`;
+        localXObjects.set(name, ref);
+        return name;
+      },
+    });
+    annotationRuns = content.length;
+    if (content.length > 0) {
+      const name = `Fm${formSeq++}`;
+      pageXObjects.set(
+        name,
+        ctx.register(
+          ctx.flateStream(content.join('\n'), {
+            Type: 'XObject',
+            Subtype: 'Form',
+            FormType: 1,
+            BBox: ctx.obj([0, 0, W, H]),
+            Group: ctx.obj({ Type: 'Group', S: 'Transparency', CS: 'DeviceRGB' }),
+            Resources: ctx.obj({
+              XObject: dictOf(ctx, localXObjects),
+              ExtGState: localGs.dict(),
+              Font: fontDict(),
+              ProcSet: ctx.obj(['PDF', 'Text', 'ImageC', 'ImageB']),
+            }),
+          }),
+        ),
+      );
+      const index = ocgs.length;
+      const ocgRef = ctx.register(
+        ctx.obj({ Type: 'OCG', Name: PDFHexString.fromText(ANNOTATION_LAYER_NAME) }),
+      );
+      ocgs.push({ ref: ocgRef, on: true });
+      layerNames.push(ANNOTATION_LAYER_NAME);
+      properties.set(`oc${index}`, ocgRef);
+      body.push(`/OC /oc${index} BDC`, 'q', `/${name} Do`, 'Q', 'EMC');
+      report.push({
+        id: ANNOTATION_LAYER_ID,
+        name: ANNOTATION_LAYER_NAME,
+        mode: 'vector',
+        on: true,
+        vectorRuns: annotationRuns,
+        rasterPixels: 0,
+      });
+    }
   }
 
   body.push('Q');
@@ -841,6 +936,207 @@ function emitText(
     runs++;
   }
   return runs;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Annotations                                                         */
+/* ------------------------------------------------------------------ */
+
+export interface AnnotationEmitOptions {
+  gs: ExtGStates;
+  /** Standard-14 Helvetica; annotations are always set in the sans face. */
+  font: PDFFont;
+  /** Its resource name (`F1`). */
+  fontRes: string;
+  /**
+   * Register one legend chip as an image XObject and return its resource name,
+   * or `null` when there is no canvas to render it on (the Node harness) — in
+   * which case the chip falls back to a flat rectangle.
+   */
+  addSwatch(swatch: AnnotSwatch): string | null;
+}
+
+/**
+ * Ascender / em-box-middle offsets above the alphabetic baseline, in em.
+ *
+ * Canvas resolves `textBaseline` from the loaded font's own metrics; pdf-lib
+ * cannot, so `'top'` and `'middle'` are approximated. Helvetica's ascender is
+ * 0.718 em and its descender 0.207, which puts the em-box middle a shade over a
+ * quarter of an em above the baseline. Being a point out on a legend row is
+ * invisible; being unable to write the row at all would not be.
+ */
+const TEXT_ASCENT = 0.73;
+const TEXT_MIDDLE = 0.32;
+
+/**
+ * The annotation IR as PDF operators.
+ *
+ * Written into the page's own y-down space (the content stream opens with
+ * `1 0 0 -1 0 H cm`), so every page-pt coordinate goes out unchanged and the
+ * text matrix carries the counter-flip. Colours are **not** graded: the
+ * renderer draws annotations after the post grade, and the file has to match.
+ */
+export function emitAnnotations(
+  shapes: readonly AnnotShape[],
+  opts: AnnotationEmitOptions,
+): string[] {
+  const out: string[] = [];
+  for (const shape of shapes) {
+    switch (shape.kind) {
+      case 'poly': {
+        if (shape.points.length < 4) break;
+        const ops: string[] = [`${num(shape.points[0])} ${num(shape.points[1])} m`];
+        for (let i = 2; i < shape.points.length; i += 2) {
+          ops.push(`${num(shape.points[i])} ${num(shape.points[i + 1])} l`);
+        }
+        if (shape.closed) ops.push('h');
+        paintOps(out, ops, shape, opts);
+        break;
+      }
+      case 'circle':
+        paintOps(out, circleOps(shape.cx, shape.cy, shape.r), shape, opts);
+        break;
+      case 'rect':
+        paintOps(out, rectOps(shape.x, shape.y, shape.w, shape.h, shape.radius ?? 0), shape, opts);
+        break;
+      case 'text':
+        emitAnnotationText(out, shape, opts);
+        break;
+      case 'swatch': {
+        const name = opts.addSwatch(shape);
+        if (name) {
+          out.push(
+            'q',
+            `/${opts.gs.get({ ca: clamp01(shape.alpha ?? 1) })} gs`,
+            // A raster is placed from its lower-left corner and the page space
+            // is y-down, so the height is negated and the origin is the bottom.
+            `${num(shape.w)} 0 0 ${num(-shape.h)} ${num(shape.x)} ${num(shape.y + shape.h)} cm`,
+            `/${name} Do`,
+            'Q',
+          );
+        } else {
+          paintOps(
+            out,
+            rectOps(shape.x, shape.y, shape.w, shape.h, 0),
+            {
+              fill: swatchFallbackColor(shape.entry),
+              stroke: shape.borderColor,
+              width: Math.max(0.25, shape.h * 0.05),
+              alpha: shape.alpha,
+            },
+            opts,
+          );
+        }
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+interface AnnotInkLike {
+  fill?: string | null;
+  stroke?: string | null;
+  width?: number;
+  alpha?: number;
+  dash?: number[];
+}
+
+function paintOps(
+  out: string[],
+  path: readonly string[],
+  ink: AnnotInkLike,
+  opts: AnnotationEmitOptions,
+): void {
+  const hasFill = Boolean(ink.fill);
+  const hasStroke = Boolean(ink.stroke) && (ink.width ?? 0) > 0;
+  if (!hasFill && !hasStroke) return;
+  const alpha = clamp01(ink.alpha ?? 1);
+  out.push('q', `/${opts.gs.get({ ca: alpha, CA: alpha })} gs`);
+  if (hasFill) out.push(`${rgOps(parseHex(ink.fill as string))} rg`);
+  if (hasStroke) {
+    out.push(`${rgOps(parseHex(ink.stroke as string))} RG`, `${num(ink.width ?? 0.5)} w`);
+    if (ink.dash && ink.dash.length > 0) {
+      out.push(`[${ink.dash.map((d) => num(d)).join(' ')}] 0 d`);
+    }
+  }
+  out.push(...path, hasFill && hasStroke ? 'B' : hasFill ? 'f' : 'S', 'Q');
+}
+
+function emitAnnotationText(
+  out: string[],
+  shape: Extract<AnnotShape, { kind: 'text' }>,
+  opts: AnnotationEmitOptions,
+): void {
+  const str = toWinAnsi(shape.text);
+  if (!str) return;
+  const size = Math.max(0.01, shape.size);
+  let width = 0;
+  try {
+    width = opts.font.widthOfTextAtSize(str, size);
+  } catch {
+    width = str.length * size * 0.55;
+  }
+  // The IR anchors text the way Canvas does; PDF only knows a baseline origin.
+  const dx = shape.align === 'center' ? -width / 2 : shape.align === 'right' ? -width : 0;
+  const dy =
+    shape.baseline === 'top'
+      ? size * TEXT_ASCENT
+      : shape.baseline === 'middle'
+        ? size * TEXT_MIDDLE
+        : 0;
+  const theta = ((shape.rotation ?? 0) * Math.PI) / 180;
+  const cos = Math.cos(theta);
+  const sin = Math.sin(theta);
+  const x = shape.x + dx * cos - dy * sin;
+  const y = shape.y + dx * sin + dy * cos;
+  out.push(
+    'q',
+    `/${opts.gs.get({ ca: clamp01(shape.alpha ?? 1) })} gs`,
+    `${rgOps(parseHex(shape.color))} rg`,
+    'BT',
+    `/${opts.fontRes} ${num(size)} Tf`,
+    // `-c -d` is the page CTM's y-flip undone for the glyph box, exactly as
+    // `emitText` does it for the drawing's own labels.
+    `${num(cos)} ${num(sin)} ${num(sin)} ${num(-cos)} ${num(x)} ${num(y)} Tm`,
+    `${winAnsiHex(str)} Tj`,
+    'ET',
+    'Q',
+  );
+}
+
+/** Circle as four cubic arcs. */
+function circleOps(cx: number, cy: number, r: number): string[] {
+  const k = r * 0.5522847498307936;
+  return [
+    `${num(cx + r)} ${num(cy)} m`,
+    `${num(cx + r)} ${num(cy + k)} ${num(cx + k)} ${num(cy + r)} ${num(cx)} ${num(cy + r)} c`,
+    `${num(cx - k)} ${num(cy + r)} ${num(cx - r)} ${num(cy + k)} ${num(cx - r)} ${num(cy)} c`,
+    `${num(cx - r)} ${num(cy - k)} ${num(cx - k)} ${num(cy - r)} ${num(cx)} ${num(cy - r)} c`,
+    `${num(cx + k)} ${num(cy - r)} ${num(cx + r)} ${num(cy - k)} ${num(cx + r)} ${num(cy)} c`,
+    'h',
+  ];
+}
+
+function rectOps(x: number, y: number, w: number, h: number, radius: number): string[] {
+  const r = Math.max(0, Math.min(radius, Math.min(Math.abs(w), Math.abs(h)) / 2));
+  if (r === 0) return [`${num(x)} ${num(y)} ${num(w)} ${num(h)} re`];
+  const k = r * 0.5522847498307936;
+  const x1 = x + w;
+  const y1 = y + h;
+  return [
+    `${num(x + r)} ${num(y)} m`,
+    `${num(x1 - r)} ${num(y)} l`,
+    `${num(x1 - r + k)} ${num(y)} ${num(x1)} ${num(y + r - k)} ${num(x1)} ${num(y + r)} c`,
+    `${num(x1)} ${num(y1 - r)} l`,
+    `${num(x1)} ${num(y1 - r + k)} ${num(x1 - r + k)} ${num(y1)} ${num(x1 - r)} ${num(y1)} c`,
+    `${num(x + r)} ${num(y1)} l`,
+    `${num(x + r - k)} ${num(y1)} ${num(x)} ${num(y1 - r + k)} ${num(x)} ${num(y1 - r)} c`,
+    `${num(x)} ${num(y + r)} l`,
+    `${num(x)} ${num(y + r - k)} ${num(x + r - k)} ${num(y)} ${num(x + r)} ${num(y)} c`,
+    'h',
+  ];
 }
 
 /* ------------------------------------------------------------------ */

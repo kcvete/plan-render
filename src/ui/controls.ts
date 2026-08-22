@@ -12,6 +12,7 @@
 
 import type { BlendMode, TextureId } from '../types';
 import { clamp, el, icon, normalizeHex, on } from './dom';
+import { paletteRow, recordColorUse } from './palette';
 import { TEXTURE_IDS, TEXTURE_LABELS, textureThumbUrl } from './textureThumbs';
 
 export interface Control<T> {
@@ -147,8 +148,24 @@ export function slider(opts: SliderOptions): Control<number> {
   };
 }
 
-/** Colour swatch + hex field. */
-export function colorInput(value: string, onChange: Change<string>): Control<string> {
+export interface ColorInputOptions {
+  /**
+   * Drop the document-palette swatch row. Only for a control where the row
+   * would not fit; the whole point is that *every* colour control has one.
+   */
+  palette?: boolean;
+}
+
+/**
+ * Colour swatch + hex field, over a strip of the document's own palette and the
+ * project's recent picks (see `src/ui/palette.ts`). Clicking a swatch commits it
+ * exactly as typing the hex would.
+ */
+export function colorInput(
+  value: string,
+  onChange: Change<string>,
+  opts: ColorInputOptions = {},
+): Control<string> {
   const picker = el('input', {
     class: 'pr-color',
     attrs: { type: 'color', value: normalizeHex(value) },
@@ -164,12 +181,14 @@ export function colorInput(value: string, onChange: Change<string>): Control<str
   });
   on(picker, 'change', () => {
     hex.value = picker.value;
+    recordColorUse(picker.value);
     onChange(picker.value, false);
   });
   const commit = (): void => {
     const v = normalizeHex(hex.value, picker.value);
     hex.value = v;
     picker.value = v;
+    recordColorUse(v);
     onChange(v, false);
   };
   on(hex, 'change', commit);
@@ -177,8 +196,24 @@ export function colorInput(value: string, onChange: Change<string>): Control<str
     if (ev.key === 'Enter') commit();
   });
 
+  const swatches =
+    opts.palette === false
+      ? null
+      : paletteRow((color) => {
+          const v = normalizeHex(color, picker.value);
+          picker.value = v;
+          hex.value = v;
+          recordColorUse(v);
+          onChange(v, false);
+        });
+
   return {
-    el: el('div', { class: 'pr-colorwrap' }, picker, hex),
+    el: el(
+      'div',
+      { class: 'pr-colorfield' },
+      el('div', { class: 'pr-colorwrap' }, picker, hex),
+      swatches?.el,
+    ),
     set(v) {
       const norm = normalizeHex(v);
       picker.value = norm;

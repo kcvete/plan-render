@@ -27,6 +27,7 @@ import { chromium, type Browser } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import { getDocument } from '#pdfjs';
 import { NODE_PDFJS_ASSETS } from './pdfjs-node';
+import { ANNOTATION_LAYER_NAME } from '../src/export/pdfExport';
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -216,14 +217,24 @@ async function main(): Promise<void> {
     `${exported.pageSize.width.toFixed(0)}×${exported.pageSize.height.toFixed(0)} pt vs ` +
       `${source.pageSize.width.toFixed(0)}×${source.pageSize.height.toFixed(0)} pt`,
   );
+  // The export adds one OCG the source never had: `Annotations`, which carries
+  // the north arrow, scale bar and legend the project asked for. Every *other*
+  // group has to be one of the drawing's own.
+  const annotationNames = exported.ocgNames.filter((n) => n === ANNOTATION_LAYER_NAME);
+  const drawingNames = exported.ocgNames.filter((n) => n !== ANNOTATION_LAYER_NAME);
   check(
     'OCG count matches',
-    exported.ocgNames.length === source.ocgNames.length,
-    `${exported.ocgNames.length} vs ${source.ocgNames.length}`,
+    drawingNames.length === source.ocgNames.length,
+    `${drawingNames.length} vs ${source.ocgNames.length}` +
+      (annotationNames.length ? ` (+${annotationNames.length} annotations)` : ''),
   );
   const sortedSource = JSON.stringify([...source.ocgNames].sort());
   const sortedExport = JSON.stringify([...exported.ocgNames].sort());
-  check('OCG names equal the input’s', sortedSource === sortedExport, exported.ocgNames.join(', '));
+  check(
+    'OCG names equal the input’s',
+    JSON.stringify([...drawingNames].sort()) === sortedSource,
+    exported.ocgNames.join(', '),
+  );
   check(
     'the browser read the same names back',
     JSON.stringify([...result.readBackNames].sort()) === sortedExport,
