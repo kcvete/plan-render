@@ -405,7 +405,10 @@ export class PlanRenderer implements Renderer {
           if (base && base.width !== size) exactPending.push(getTexture(req));
         }
         base ??= await getTexture(req);
-        texture = style.fill.tint > 0 ? await this.tint(base, style.fill.color, style.fill.tint) : base;
+        texture =
+          style.fill.tint > 0
+            ? await this.tint(base, `${req.kind}|${req.seed}`, style.fill.color, style.fill.tint)
+            : base;
       }
 
       let sprites: readonly TreeSprite[] = [];
@@ -468,8 +471,9 @@ export class PlanRenderer implements Renderer {
     };
   }
 
-  private tint(base: ImageBitmap, color: string, amount: number): Promise<ImageBitmap> {
-    const key = `${base.width}x${base.height}|${color}|${amount}`;
+  private tint(base: ImageBitmap, identity: string, color: string, amount: number): Promise<ImageBitmap> {
+    // `identity` (kind|seed) keeps two textures of equal size and tint apart.
+    const key = `${identity}|${base.width}x${base.height}|${color}|${amount}`;
     let entry = this.tintCache.get(key);
     if (!entry) {
       entry = (async () => {
