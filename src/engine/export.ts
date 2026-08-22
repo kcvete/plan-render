@@ -37,6 +37,22 @@ export async function exportPngWith(
   project: Project,
   options: RenderOptions & { filename?: string },
 ): Promise<Blob> {
+  // An export holds one `Prepared` — and the texture bitmaps inside it — for
+  // its whole (tens of seconds) run. Registering it as a job keeps the
+  // renderer's cache eviction from closing those bitmaps underneath us.
+  renderer.beginJob();
+  try {
+    return await exportPngInto(renderer, project, options);
+  } finally {
+    renderer.endJob();
+  }
+}
+
+async function exportPngInto(
+  renderer: PlanRenderer,
+  project: Project,
+  options: RenderOptions & { filename?: string },
+): Promise<Blob> {
   const { width, height, scale, viewport } = renderer.outputSize(options);
   const maxTile = Math.max(256, options.maxTile ?? DEFAULT_MAX_TILE);
   const prepared = await renderer.prepare(project, scale, false);

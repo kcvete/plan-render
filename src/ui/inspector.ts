@@ -7,7 +7,7 @@
  * applied, JSON imported, undo) never yanks focus out of a slider mid-drag.
  */
 
-import { styleFor } from '../core/project';
+import { resolveStrokeMode, styleFor } from '../core/project';
 import type {
   BlendMode,
   LayerStyle,
@@ -230,8 +230,20 @@ export function createInspector(store: Store): Inspector {
     const strokeOn = checkbox('Draw strokes', style.stroke.enabled, (v) =>
       patch({ stroke: { enabled: v } }),
     );
+    // Always write `mode` alongside the colour: with `mode` unset the engine
+    // infers it from the colour, and `#000000` infers as "use the PDF's own
+    // stroke colours" — so picking pure black here used to silently revert the
+    // layer instead of making it black.
     const strokeColor = colorInput(style.stroke.color, (v, c) =>
-      patch({ stroke: { color: v } }, c),
+      patch({ stroke: { color: v, mode: 'color' } }, c),
+    );
+    const strokeColorMode = select(
+      [
+        ['source', 'From PDF'],
+        ['color', 'Override'],
+      ] as const,
+      resolveStrokeMode(style.stroke),
+      (v) => patch({ stroke: { mode: v } }),
     );
     const strokeSource = checkbox('Use width from PDF', style.stroke.useSourceWidth, (v) =>
       patch({ stroke: { useSourceWidth: v } }),
@@ -256,9 +268,13 @@ export function createInspector(store: Store): Inspector {
       patch({ stroke: { blend: v as BlendMode } }),
     );
     const widthRow = row('Width', strokeWidth.el);
+    // Kept visible in both modes: under "From PDF" this colour is still the
+    // fallback for source-stroked items that carry no stroke colour of their own.
+    const strokeColorRow = row('Colour', strokeColor.el, 'Override colour, and the fallback when the PDF item has none');
     strokeSec.body.append(
       wideRow(strokeOn.el),
-      row('Colour', strokeColor.el),
+      row('Colour source', strokeColorMode.el, "Keep the PDF's stroke colours, or override them"),
+      strokeColorRow,
       wideRow(strokeSource.el),
       widthRow,
       row('Dash', strokeDash.el),
@@ -267,6 +283,7 @@ export function createInspector(store: Store): Inspector {
     );
     syncers.push((s) => {
       strokeOn.set(s.stroke.enabled);
+      strokeColorMode.set(resolveStrokeMode(s.stroke));
       strokeColor.set(s.stroke.color);
       strokeSource.set(s.stroke.useSourceWidth);
       strokeWidth.set(s.stroke.width);

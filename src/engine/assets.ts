@@ -20,6 +20,7 @@
  * ~150 ms to synthesise and must happen once per session, not once per tile.
  */
 
+import { LruCache } from '../core/lru';
 import type { AssetProvider, SpriteRequest, TextureRequest, TreeSprite } from '../types';
 import { generateTextureFallback, generateTreeSpritesFallback } from './fallbackAssets';
 
@@ -30,8 +31,28 @@ const fallbackProvider: AssetProvider = {
 
 let provider: AssetProvider = fallbackProvider;
 
-const textureCache = new Map<string, Promise<ImageBitmap>>();
-const spriteCache = new Map<string, Promise<TreeSprite[]>>();
+/**
+ * Byte budgets. Every zoom bucket and every style edit that changes a texture
+ * request mints a new key, so these must be bounded: at export scale a single
+ * tile is 2048² × 4 = 16 MB, and the sample has eleven layers.
+ *
+ * Evicted bitmaps are dropped, not `close()`d: a `Prepared` from a render still
+ * in flight may point at one, and closing it would throw mid-frame. Dropping
+ * the reference is what bounds the growth; the GC does the rest.
+ */
+const TEXTURE_CACHE_BYTES = 192 * 1024 * 1024;
+const SPRITE_CACHE_BYTES = 96 * 1024 * 1024;
+
+const textureCache = new LruCache<Promise<ImageBitmap>>({
+  maxCost: TEXTURE_CACHE_BYTES,
+  maxEntries: 64,
+  minEntries: 4,
+});
+const spriteCache = new LruCache<Promise<TreeSprite[]>>({
+  maxCost: SPRITE_CACHE_BYTES,
+  maxEntries: 24,
+  minEntries: 2,
+});
 
 /** Install the real `src/assets` implementation (or part of it). */
 export function setAssetProvider(next: Partial<AssetProvider>): void {
@@ -62,7 +83,7 @@ export function getTexture(req: TextureRequest): Promise<ImageBitmap> {
     });
     const promise = entry;
     void promise.then((bitmap) => readyTextures.set(promise, bitmap), () => undefined);
-    textureCache.set(key, entry);
+    textureCache.set(key, entry, req.size * req.size * 4);
   }
   return entry;
 }
@@ -77,7 +98,7 @@ export function peekTexture(req: TextureRequest): ImageBitmap | null {
   const suffix = `|${req.color ?? ''}`;
   let best: ImageBitmap | null = null;
   let bestDist = Infinity;
-  for (const [key, value] of textureCache) {
+  for (const [key, value] of textureCache.entries()) {
     if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
     const ready = readyTextures.get(value);
     if (!ready) continue;
@@ -101,7 +122,7 @@ export function peekTreeSprites(req: SpriteRequest): TreeSprite[] | null {
   const suffix = `|${req.count}`;
   let best: TreeSprite[] | null = null;
   let bestDist = Infinity;
-  for (const [key, value] of spriteCache) {
+  for (const [key, value] of spriteCache.entries()) {
     if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
     const ready = readySprites.get(value);
     if (!ready) continue;
@@ -125,7 +146,7 @@ export function getTreeSprites(req: SpriteRequest): Promise<TreeSprite[]> {
     });
     const promise = entry;
     void promise.then((sprites) => readySprites.set(promise, sprites), () => undefined);
-    spriteCache.set(key, entry);
+    spriteCache.set(key, entry, req.size * req.size * 4 * 2 * req.count);
   }
   return entry;
 }

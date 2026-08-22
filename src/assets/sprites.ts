@@ -21,6 +21,7 @@
  * Every random draw comes from the seeded `Rng`, so a `(set, seed, size,
  * count)` request always produces identical pixels.
  */
+import { LruCache } from '../core/lru.ts';
 import type { GenerateTreeSprites, SpriteRequest, SpriteSetId, TreeSprite } from '../types.ts';
 import { clamp, fbm2, smoothstep } from './noise.ts';
 import {
@@ -445,8 +446,29 @@ function spriteKey(set: SpriteSetId, seed: number, size: number, count: number):
   return `${set}|${seed >>> 0}|${size}|${count}`;
 }
 
-const dataCache = new Map<string, TreeSpriteData[]>();
-const bitmapCache = new Map<string, Promise<TreeSprite[]>>();
+/**
+ * Byte budgets — a set is `count` canopies plus `count` shadows, so a 12-variant
+ * 256² set is 6 MB, and every change of `symbols.seed` (a live inspector field)
+ * asks for a brand-new set. Bounded LRU rather than an ever-growing map.
+ */
+const SPRITE_DATA_BYTES = 64 * 1024 * 1024;
+const SPRITE_BITMAP_BYTES = 96 * 1024 * 1024;
+
+const dataCache = new LruCache<TreeSpriteData[]>({
+  maxCost: SPRITE_DATA_BYTES,
+  maxEntries: 16,
+  minEntries: 1,
+});
+const bitmapCache = new LruCache<Promise<TreeSprite[]>>({
+  maxCost: SPRITE_BITMAP_BYTES,
+  maxEntries: 16,
+  minEntries: 1,
+});
+
+/** Bytes one sprite set occupies (canopy + shadow per variant). */
+function spriteSetBytes(size: number, count: number): number {
+  return size * size * 4 * 2 * count;
+}
 
 function normalize(req: SpriteRequest): Required<SpriteRequest> {
   return {
@@ -464,7 +486,7 @@ export function getTreeSpriteData(req: SpriteRequest): TreeSpriteData[] {
   let sprites = dataCache.get(key);
   if (!sprites) {
     sprites = generateTreeSpriteData(n);
-    dataCache.set(key, sprites);
+    dataCache.set(key, sprites, spriteSetBytes(n.size, n.count));
   }
   return sprites;
 }
@@ -485,7 +507,7 @@ export const generateTreeSprites: GenerateTreeSprites = (req: SpriteRequest) => 
       bitmapCache.delete(key);
       throw err;
     });
-    bitmapCache.set(key, promise);
+    bitmapCache.set(key, promise, spriteSetBytes(n.size, n.count));
   }
   return promise;
 };

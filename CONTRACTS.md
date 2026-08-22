@@ -161,7 +161,14 @@ Semantics the engine must honour:
   item's `index`, so pan/zoom/re-export never reshuffles the trees.
 
 `Project` = `{ version: 1, name, styles: Record<layerId, LayerStyle>, background,
-order: layerId[], post }`.
+order: layerId[], post, layerNames? }`.
+
+`layerNames` is a `layerId -> name` map written alongside the id-keyed `styles`
+and `order`. Ids are pdf.js OCG object ids and only stable within one loaded
+document, so an exported preset is re-keyed onto whatever PDF it is imported
+into by `retargetProject(doc, project)`; the UI reports how many layers matched
+(and warns when none did) rather than silently rendering everything at its
+default style.
 
 ### Presets
 

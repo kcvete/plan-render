@@ -24,6 +24,7 @@
  * single shared step, `TextureRequest.color` can re-tint any texture without
  * flattening its internal contrast (see `retint()`).
  */
+import { LruCache } from '../core/lru.ts';
 import type { GenerateTexture, TextureId, TextureRequest } from '../types.ts';
 import { clamp, fbm2, smoothstep, valueNoise2, warpedFbm2, warpedWorley2 } from './noise.ts';
 import {
@@ -792,10 +793,33 @@ function cacheKey(kind: TextureId, seed: number, size: number, color?: string): 
   return `${kind}|${seed >>> 0}|${size}|${color ?? ''}`;
 }
 
-const dataCache = new Map<string, RgbaImage>();
-const bitmapCache = new Map<string, Promise<ImageBitmap>>();
-const canvasCache = new Map<string, HTMLCanvasElement | OffscreenCanvas>();
-const thumbCache = new Map<string, RgbaImage>();
+/**
+ * Cache budgets.
+ *
+ * These are keyed by `(kind, seed, size, colour)` and the engine derives `size`
+ * from the zoom level, so a session that pans and zooms mints new keys forever.
+ * A 2048² tile is 16 MB as an `RgbaImage` and 16 MB again as an `ImageBitmap`,
+ * so unbounded maps here were the largest single retention in the app. LRU by
+ * bytes keeps the working set (the handful of tiles the current view needs)
+ * while letting old resolutions go.
+ */
+const DATA_CACHE_BYTES = 96 * 1024 * 1024;
+const BITMAP_CACHE_BYTES = 128 * 1024 * 1024;
+const CANVAS_CACHE_BYTES = 64 * 1024 * 1024;
+const THUMB_CACHE_ENTRIES = 64;
+
+const dataCache = new LruCache<RgbaImage>({ maxCost: DATA_CACHE_BYTES, maxEntries: 48, minEntries: 2 });
+const bitmapCache = new LruCache<Promise<ImageBitmap>>({
+  maxCost: BITMAP_CACHE_BYTES,
+  maxEntries: 48,
+  minEntries: 2,
+});
+const canvasCache = new LruCache<HTMLCanvasElement | OffscreenCanvas>({
+  maxCost: CANVAS_CACHE_BYTES,
+  maxEntries: 16,
+  minEntries: 1,
+});
+const thumbCache = new LruCache<RgbaImage>({ maxCost: THUMB_CACHE_ENTRIES });
 
 function normalize(req: TextureRequest): Required<Omit<TextureRequest, 'color'>> & {
   color?: string;
@@ -816,7 +840,7 @@ export function getTextureData(req: TextureRequest): RgbaImage {
   let img = dataCache.get(key);
   if (!img) {
     img = generateTextureData(n);
-    dataCache.set(key, img);
+    dataCache.set(key, img, img.width * img.height * 4);
   }
   return img;
 }
@@ -834,7 +858,7 @@ export const generateTexture: GenerateTexture = (req: TextureRequest) => {
       bitmapCache.delete(key);
       throw err;
     });
-    bitmapCache.set(key, promise);
+    bitmapCache.set(key, promise, n.size * n.size * 4);
   }
   return promise;
 };
@@ -870,7 +894,7 @@ export function getTextureCanvas(
   let canvas = canvasCache.get(key);
   if (!canvas) {
     canvas = toCanvas(getTextureData(n));
-    canvasCache.set(key, canvas);
+    canvasCache.set(key, canvas, n.size * n.size * 4);
   }
   return canvas;
 }

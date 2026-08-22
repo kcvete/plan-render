@@ -307,6 +307,25 @@ export function toCanvas(img: RgbaImage): HTMLCanvasElement | OffscreenCanvas {
 }
 
 /**
+ * RGBA buffer → `data:image/png` URL, synchronously.
+ *
+ * Deliberately does **not** go through {@link toCanvas}: that prefers an
+ * `OffscreenCanvas`, which has no `toDataURL` (only the async `convertToBlob`).
+ * Callers that need a URL to drop into `background-image` right now — the
+ * texture dropdowns — need a DOM canvas. Returns `null` outside a document.
+ */
+export function toDataUrl(img: RgbaImage, type = 'image/png'): string | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.width;
+  canvas.height = img.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.putImageData(new ImageData(img.data, img.width, img.height), 0, 0);
+  return canvas.toDataURL(type);
+}
+
+/**
  * Nearest-ish box downscale to a square thumbnail. Pure typed-array code so it
  * works without a canvas; averages source pixels so the result is not aliased.
  */

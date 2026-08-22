@@ -62,6 +62,7 @@ export {
   hexToRgb,
   rgbToHex,
   toCanvas,
+  toDataUrl,
   toImageBitmap,
   type Rgb,
   type RgbaImage,

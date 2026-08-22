@@ -20,8 +20,8 @@
 import './style.css';
 import { loadPlanDocument } from './core/loadPdf';
 import { configurePdfWorker, PDFJS_ASSETS } from './core/pdfWorker';
-import { createProject, parseProject } from './core/project';
-import { getTextureThumbnailData, toCanvas } from './assets';
+import { createProject, parseProject, retargetProject } from './core/project';
+import { getTextureThumbnailData, toDataUrl } from './assets';
 import { generateTexture } from './assets/textures';
 import { generateTreeSprites } from './assets/sprites';
 import { createCanvas, exportPngWith, PlanRenderer, setAssetProvider, type AnyCanvas } from './engine';
@@ -104,11 +104,14 @@ function workerAssetProvider(): AssetProvider {
 
 setTextureThumbProvider((id: TextureId, size: number) => {
   try {
-    const canvas = toCanvas(getTextureThumbnailData(id, size));
-    // The inspector wants a `data:` URL synchronously; OffscreenCanvas cannot
-    // give one, so fall through to the UI's own painted swatch in that case.
-    return canvas instanceof HTMLCanvasElement ? canvas.toDataURL('image/png') : null;
-  } catch {
+    // Must be a DOM canvas: the inspector wants a `data:` URL synchronously and
+    // only `HTMLCanvasElement` has `toDataURL`. `toCanvas()` prefers an
+    // `OffscreenCanvas` wherever one exists — i.e. always — so going through it
+    // made this provider dead code and the dropdowns fell back to the UI's
+    // hand-painted approximations.
+    return toDataUrl(getTextureThumbnailData(id, size));
+  } catch (err) {
+    console.warn('plan-render: texture thumbnail failed', err);
     return null;
   }
 });
@@ -460,7 +463,9 @@ const api: PlanRenderApi = {
   },
 
   async importProject(json) {
-    const next = parseProject(json);
+    const parsed = parseProject(json);
+    // Same re-keying the import button does: preset ids are per-document.
+    const next = doc ? retargetProject(doc, parsed).project : parsed;
     project = next;
     panel.setProject(next);
     await renderNow();

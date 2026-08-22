@@ -24,6 +24,7 @@
  * grade is integer maths rather than `ctx.filter`.
  */
 
+import { LruCache } from '../core/lru';
 import { paintOrder, styleFor } from '../core/project';
 import type {
   CreateRenderer,
@@ -83,6 +84,18 @@ const SPRITE_VARIANTS = 8;
  * Moody preset fits; bigger windows degrade to caching fewer layers.
  */
 const LAYER_CACHE_BYTES = 320 * 1024 * 1024;
+/**
+ * Byte budget for tinted texture tiles. Keys are `(size, colour, amount)` and
+ * both colour and amount are live inspector controls, so one drag of the Tint
+ * slider used to mint ~100 permanent entries — 1.6 GB of 2048² bitmaps at
+ * export scale. 64 MB still holds four 2048² tiles, which is more than any one
+ * frame asks for.
+ */
+const TINT_CACHE_BYTES = 64 * 1024 * 1024;
+/** …and a key cap, since at preview resolutions a tile is only ~16 KB. */
+const TINT_CACHE_ENTRIES = 24;
+/** Symbol plans are cheap but per-`(layer, symbol style)`; a seed drag adds one each. */
+const SYMBOL_PLAN_ENTRIES = 16;
 
 /* ------------------------------------------------------------------ */
 /* Per-render preparation                                              */
@@ -176,8 +189,21 @@ export class PlanRenderer implements Renderer {
   private readonly pool = new CanvasPool();
   private readonly blur: BlurBackend;
   /** `layerId|JSON(symbols)` → plan. Circle selection is style-dependent. */
-  private readonly symbolPlanCache = new Map<string, SymbolPlan>();
-  private readonly tintCache = new Map<string, Promise<ImageBitmap>>();
+  private readonly symbolPlanCache = new LruCache<SymbolPlan>({ maxCost: SYMBOL_PLAN_ENTRIES });
+  /**
+   * `size|colour|amount` → tinted texture. Bounded, and evicted bitmaps are
+   * closed rather than left to the GC — but only once no render or export is
+   * in flight, since a `Prepared` built earlier still points at them.
+   */
+  private readonly tintCache = new LruCache<Promise<ImageBitmap>>({
+    maxCost: TINT_CACHE_BYTES,
+    maxEntries: TINT_CACHE_ENTRIES,
+    minEntries: 2,
+    onEvict: (entry) => this.closeWhenIdle(entry),
+  });
+  /** Renders/exports currently holding a `Prepared` (see {@link beginJob}). */
+  private jobs = 0;
+  private pendingClose: Promise<ImageBitmap>[] = [];
   /**
    * Batched `Path2D` geometry per layer. The build is pure JS over up to 44k
    * items (~40 ms) and depends only on style + hairline width, not on the view,
@@ -246,6 +272,19 @@ export class PlanRenderer implements Renderer {
     options: InteractiveRenderOptions,
   ): Promise<RenderResult> {
     if (this.disposed) throw new Error('plan-render: renderer disposed');
+    this.beginJob();
+    try {
+      return await this.renderToInner(target, project, options);
+    } finally {
+      this.endJob();
+    }
+  }
+
+  private async renderToInner(
+    target: AnyCanvas,
+    project: Project,
+    options: InteractiveRenderOptions,
+  ): Promise<RenderResult> {
     const started = now();
     const { width, height, scale, viewport } = this.outputSize(options);
     const preview = options.preview === true;
@@ -311,7 +350,9 @@ export class PlanRenderer implements Renderer {
     this.pool.dispose();
     this.blur.dispose();
     this.symbolPlanCache.clear();
-    this.tintCache.clear();
+    this.tintCache.clear(true);
+    this.jobs = 0;
+    this.flushClose();
     this.itemsByLayer.clear();
     this.batchCache.clear();
     this.rasterCache.clear();
@@ -484,9 +525,40 @@ export class PlanRenderer implements Renderer {
         resetCtx(ctx);
         return await createImageBitmap(canvas);
       })();
-      this.tintCache.set(key, entry);
+      this.tintCache.set(key, entry, base.width * base.height * 4);
     }
     return entry;
+  }
+
+  /**
+   * Mark the start / end of a render or export that will hold on to bitmaps
+   * from {@link tint}. Closing an `ImageBitmap` that a `Prepared` still points
+   * at would throw mid-frame, so evictions queue up until the last job ends.
+   */
+  beginJob(): void {
+    this.jobs++;
+  }
+
+  endJob(): void {
+    this.jobs = Math.max(0, this.jobs - 1);
+    if (this.jobs === 0) this.flushClose();
+  }
+
+  private closeWhenIdle(entry: Promise<ImageBitmap>): void {
+    this.pendingClose.push(entry);
+    if (this.jobs === 0) this.flushClose();
+  }
+
+  private flushClose(): void {
+    if (this.pendingClose.length === 0) return;
+    const queued = this.pendingClose;
+    this.pendingClose = [];
+    for (const entry of queued) {
+      void entry.then(
+        (bitmap) => bitmap.close(),
+        () => undefined,
+      );
+    }
   }
 
   /**

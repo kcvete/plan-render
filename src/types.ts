@@ -359,6 +359,15 @@ export interface Project {
   order: string[];
   /** Global post effects applied to the composited page. */
   post: PostStyle;
+  /**
+   * `layerId -> layer name` recorded when the project was created or exported.
+   *
+   * `styles` and `order` are keyed by pdf.js OCG ids, which are only stable
+   * within one loaded document, so this map is what lets an imported preset be
+   * re-keyed onto another PDF (`retargetProject`). Optional: an older preset
+   * file simply has no names to match on.
+   */
+  layerNames?: Record<string, string>;
 }
 
 export interface PostStyle {

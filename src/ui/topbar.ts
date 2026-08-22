@@ -8,7 +8,7 @@
  * download, which is pure and cheap.
  */
 
-import { parseProject, serializeProject } from '../core/project';
+import { parseProject, retargetProject, serializeProject, type RetargetResult } from '../core/project';
 import type { Project } from '../types';
 import { downloadBlob, el, icon, on } from './dom';
 import { presetOptions } from './presets';
@@ -74,8 +74,18 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       void file
         .text()
         .then((text) => {
-          cb.onImport(parseProject(text));
-          store.setStatus(`Imported ${file.name}`);
+          const parsed = parseProject(text);
+          const doc = store.doc;
+          if (!doc) {
+            cb.onImport(parsed);
+            store.setStatus(`Imported ${file.name} — no document loaded yet`);
+            return;
+          }
+          // Preset JSON is keyed by per-document OCG ids: re-key it onto this
+          // document by layer name, and say how much of it actually landed.
+          const result = retargetProject(doc, parsed);
+          cb.onImport(result.project);
+          store.setStatus(`${importSummary(file.name, result)}`);
         })
         .catch((err: unknown) => store.setStatus(`Import failed: ${String(err)}`));
     }),
@@ -85,7 +95,10 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     const project = store.project;
     if (!project) return;
     const name = `${(project.name || 'preset').toLowerCase().replace(/\s+/g, '-')}.json`;
-    downloadBlob(new Blob([serializeProject(project)], { type: 'application/json' }), name);
+    downloadBlob(
+      new Blob([serializeProject(project, store.doc ?? undefined)], { type: 'application/json' }),
+      name,
+    );
     store.setStatus(`Saved ${name}`);
   });
 
@@ -199,4 +212,27 @@ function iconButton(name: string, title: string, fn: () => void): HTMLButtonElem
   const b = el('button', { class: 'pr-btn pr-btn-icon', attrs: { type: 'button', title } }, icon(name));
   on(b, 'click', fn);
   return b;
+}
+
+/**
+ * What an import actually did. Silence here was the bug: a preset from another
+ * PDF used to report a plain "Imported <file>" while every layer quietly fell
+ * back to its default style.
+ */
+export function importSummary(fileName: string, r: RetargetResult): string {
+  if (r.total === 0) return `Imported ${fileName} — it contains no layer styles`;
+  const matched = r.byId + r.byName;
+  if (matched === 0) {
+    return (
+      `Imported ${fileName} — ⚠ none of its ${r.total} layers match this document; ` +
+      `every layer is at its default style`
+    );
+  }
+  const how = r.byName > 0 ? ` (${r.byName} matched by name)` : '';
+  if (matched < r.total) {
+    return `Imported ${fileName} — ${matched}/${r.total} layers applied${how}; ⚠ no match for ${r.unmatched
+      .slice(0, 3)
+      .join(', ')}${r.unmatched.length > 3 ? '…' : ''}`;
+  }
+  return `Imported ${fileName} — ${matched} layers applied${how}`;
 }

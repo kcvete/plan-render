@@ -15,6 +15,7 @@
  */
 
 import { replayPath } from '../core/path';
+import { resolveStrokeMode } from '../core/project';
 import type { LayerStyle, PlanItem } from '../types';
 import type { Ctx2D } from './canvas';
 import { rgba } from './color';
@@ -59,8 +60,6 @@ export interface LayerPaintStats {
   strokes: number;
 }
 
-/** `defaultStroke().color` — the sentinel for "no explicit stroke colour". */
-const DEFAULT_STROKE_COLOR = '#000000';
 
 /**
  * Should this item be filled with the layer's *styled* fill?
@@ -80,9 +79,7 @@ function wantsStyledFill(item: PlanItem, closed: boolean): boolean {
 
 /** Resolve `stroke.mode`, inferring it from the colour when unset. */
 export function strokeUsesSourceColor(style: LayerStyle): boolean {
-  const mode = style.stroke.mode;
-  if (mode) return mode === 'source';
-  return style.stroke.color.toLowerCase() === DEFAULT_STROKE_COLOR;
+  return resolveStrokeMode(style.stroke) === 'source';
 }
 
 /**

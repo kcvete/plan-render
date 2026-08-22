@@ -165,17 +165,32 @@ interface Target {
   h: number;
 }
 
-class WebGLBlur implements BlurBackend {
-  readonly kind = 'webgl2' as const;
+/**
+ * `HTMLCanvasElement` fires `webglcontextlost`/`webglcontextrestored`;
+ * `OffscreenCanvas` is specified to fire `contextlost`/`contextrestored`
+ * (Chromium currently fires the `webgl*` names there too). Listening for both
+ * names on both canvas kinds costs nothing and misses neither.
+ */
+const LOST_EVENTS = ['webglcontextlost', 'contextlost'] as const;
+const RESTORED_EVENTS = ['webglcontextrestored', 'contextrestored'] as const;
 
+class WebGLBlur implements BlurBackend {
   private readonly canvas: AnyCanvas;
   private readonly gl: WebGL2RenderingContext;
-  private readonly blurProgram: WebGLProgram;
-  private readonly blitProgram: WebGLProgram;
-  private readonly vao: WebGLVertexArrayObject;
-  private readonly srcTex: WebGLTexture;
+  private blurProgram: WebGLProgram;
+  private blitProgram: WebGLProgram;
+  private vao: WebGLVertexArrayObject;
+  private srcTex: WebGLTexture;
   private targets: Target[] = [];
   private lost = false;
+  /**
+   * Stand-in used while the GL context is gone. A lost context turns every
+   * `gl.*` call into a no-op, so without this the blur would silently return a
+   * blank buffer — and a blank blur fed through `destination-in` erases the
+   * whole layer (see `effects.ts`). Created on demand, kept afterwards.
+   */
+  private fallback: Canvas2DBlur | null = null;
+  private warned = false;
 
   constructor(canvas: AnyCanvas, gl: WebGL2RenderingContext) {
     this.canvas = canvas;
@@ -189,18 +204,82 @@ class WebGLBlur implements BlurBackend {
     if (!tex) throw new Error('webgl2: createTexture failed');
     this.srcTex = tex;
 
-    if ('addEventListener' in canvas) {
-      (canvas as HTMLCanvasElement).addEventListener('webglcontextlost', () => {
-        this.lost = true;
-      });
+    const target = canvas as unknown as EventTarget;
+    if (typeof target.addEventListener === 'function') {
+      for (const name of LOST_EVENTS) {
+        target.addEventListener(name, (ev: Event) => {
+          // Without `preventDefault()` the browser never fires `*restored`.
+          ev.preventDefault();
+          this.onLost();
+        });
+      }
+      for (const name of RESTORED_EVENTS) {
+        target.addEventListener(name, () => this.onRestored());
+      }
     }
+  }
+
+  /** `'canvas2d'` while the GL context is gone — diagnostics reflect reality. */
+  get kind(): 'webgl2' | 'canvas2d' {
+    return this.contextLost ? 'canvas2d' : 'webgl2';
   }
 
   get contextLost(): boolean {
     return this.lost || this.gl.isContextLost();
   }
 
+  private onLost(): void {
+    if (this.lost) return;
+    this.lost = true;
+    this.targets = [];
+    if (!this.warned) {
+      this.warned = true;
+      console.warn('plan-render: WebGL2 context lost — blurring on Canvas2D until it is restored');
+    }
+  }
+
+  private onRestored(): void {
+    if (!this.lost) return;
+    const gl = this.gl;
+    if (gl.isContextLost()) return;
+    try {
+      this.blurProgram = linkProgram(gl, VERT_SRC, BLUR_FRAG_SRC);
+      this.blitProgram = linkProgram(gl, VERT_SRC, BLIT_FRAG_SRC);
+      const vao = gl.createVertexArray();
+      const tex = gl.createTexture();
+      if (!vao || !tex) throw new Error('webgl2: reallocation failed');
+      this.vao = vao;
+      this.srcTex = tex;
+      this.targets = [];
+      this.lost = false;
+      this.warned = false;
+    } catch (err) {
+      // Stay on the Canvas2D fallback rather than render blank layers.
+      console.warn('plan-render: WebGL2 context restore failed, staying on Canvas2D', err);
+    }
+  }
+
+  private canvas2d(): Canvas2DBlur {
+    return (this.fallback ??= new Canvas2DBlur());
+  }
+
   blurInto(dst: Ctx2D, src: BlurSource, w: number, h: number, sigmaPx: number): void {
+    // A lost context silently no-ops every GL call, so this check is the only
+    // thing between a GPU reset and every feathered layer disappearing.
+    if (this.contextLost) {
+      this.canvas2d().blurInto(dst, src, w, h, sigmaPx);
+      return;
+    }
+    try {
+      this.blurGl(dst, src, w, h, sigmaPx);
+    } catch (err) {
+      if (!this.gl.isContextLost()) throw err;
+      this.onLost();
+      this.canvas2d().blurInto(dst, src, w, h, sigmaPx);
+    }
+  }
+
+  private blurGl(dst: Ctx2D, src: BlurSource, w: number, h: number, sigmaPx: number): void {
     const gl = this.gl;
     resizeGlCanvas(this.canvas, w, h);
     gl.viewport(0, 0, w, h);
@@ -276,6 +355,14 @@ class WebGLBlur implements BlurBackend {
     gl.bindVertexArray(null);
     gl.flush();
 
+    // The context can go away *during* the passes above; the drawing buffer is
+    // then blank and copying it would erase the layer.
+    if (gl.isContextLost()) {
+      this.onLost();
+      this.canvas2d().blurInto(dst, src, w, h, sigmaPx);
+      return;
+    }
+
     resetCtx(dst);
     dst.clearRect(0, 0, w, h);
     dst.drawImage(this.canvas, 0, 0);
@@ -304,7 +391,10 @@ class WebGLBlur implements BlurBackend {
   }
 
   dispose(): void {
+    this.fallback?.dispose();
+    this.fallback = null;
     const gl = this.gl;
+    if (gl.isContextLost()) return;
     for (const t of this.targets) {
       gl.deleteFramebuffer(t.fbo);
       gl.deleteTexture(t.tex);
@@ -477,7 +567,7 @@ export function createBlurBackend(preferWebGL = true): BlurBackend {
         preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
       }) as WebGL2RenderingContext | null;
-      if (gl) return new WebGLBlur(canvas, gl);
+      if (gl && !gl.isContextLost()) return new WebGLBlur(canvas, gl);
     } catch (err) {
       console.warn('plan-render: WebGL2 blur unavailable, falling back to Canvas2D', err);
     }
