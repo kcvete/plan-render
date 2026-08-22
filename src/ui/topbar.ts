@@ -2,10 +2,12 @@
  * Top bar — document, preset, import/export.
  *
  * Owns the file input (and the whole-window drag-and-drop target), the preset
- * dropdown, preset JSON import/export, and the PNG export button with its DPI
- * select. Everything that costs real work is handed back to the panel's owner
- * through callbacks; the only thing done in here is `serializeProject` →
- * download, which is pure and cheap.
+ * dropdown, preset JSON import/export, the PNG export button with its DPI
+ * select, and the DXF export with its scale/units inputs. Everything that costs
+ * real work is handed back to the panel's owner through callbacks; the two
+ * things done in here are `serializeProject` → download (pure and cheap) and the
+ * DXF export, which is self-contained enough to run straight off the store when
+ * no `onExportDxf` callback is wired.
  */
 
 import { parseProject, retargetProject, serializeProject, type RetargetResult } from '../core/project';
@@ -14,6 +16,17 @@ import type { Project } from '../types';
 import { downloadBlob, el, icon, on } from './dom';
 import { presetOptions } from './presets';
 import type { ExportDpi, Store } from './store';
+
+/** What the DXF controls in the top bar resolve to. */
+export interface DxfExportRequest {
+  /** Plan scale denominator: `500` for M 1:500. */
+  scaleDenominator: number;
+  units: 'mm' | 'm';
+  /** Recover style-hidden linework onto frozen `__hidden` sub-layers. */
+  includeHiddenStrokes: boolean;
+  /** Resolution of the per-layer rasters, taken from the PNG dpi select. */
+  imageDpi: number;
+}
 
 export interface TopBarCallbacks {
   onOpenFile(file: File): void;
@@ -26,6 +39,11 @@ export interface TopBarCallbacks {
    * except the document and the project, both of which are already in the store.
    */
   onExportPdf?(dpi: PdfDpi): void;
+  /**
+   * Optional: take over the DXF export (progress reporting, worker, …). When it
+   * is absent the top bar does the export itself and downloads the zip.
+   */
+  onExportDxf?(request: DxfExportRequest): void;
 }
 
 /**
@@ -43,6 +61,12 @@ export interface TopBar {
 
 const DPI_OPTIONS: readonly ExportDpi[] = [72, 150, 200];
 const PDF_DPI_OPTIONS: readonly PdfDpi[] = [96, 150, 200, 300];
+
+/** Plan scales a landscape drawing is normally issued at. */
+const SCALE_PRESETS: readonly number[] = [1, 100, 200, 250, 500, 1000, 2000, 5000];
+
+/** `1 pt` in mm — page points are paper, and DXF wants real-world units. */
+const PT_TO_MM = 25.4 / 72;
 
 export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
   const disposers: (() => void)[] = [];
@@ -212,6 +236,114 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     ).toLocaleString()} px`;
   }
 
+  /* --- DXF export ------------------------------------------------------ */
+
+  const scaleSelect = el('select', {
+    class: 'pr-select',
+    attrs: { title: 'Plan scale — 1:500 means one paper mm is 500 mm on the ground' },
+  });
+  for (const denominator of SCALE_PRESETS) {
+    scaleSelect.appendChild(
+      el('option', {
+        text: denominator === 1 ? '1:1' : `1:${denominator}`,
+        attrs: { value: denominator },
+      }),
+    );
+  }
+  scaleSelect.value = '500';
+
+  const unitsSelect = el('select', {
+    class: 'pr-select',
+    attrs: { title: 'Drawing units ($INSUNITS)' },
+  });
+  unitsSelect.appendChild(el('option', { text: 'mm', attrs: { value: 'mm' } }));
+  unitsSelect.appendChild(el('option', { text: 'm', attrs: { value: 'm' } }));
+  unitsSelect.value = 'm';
+
+  const hiddenCheck = el('input', { class: 'pr-check', attrs: { type: 'checkbox' } });
+  const hiddenLabel = el(
+    'label',
+    {
+      class: 'pr-checkwrap',
+      attrs: {
+        title:
+          'Also export linework this style hides (stroke off), on frozen __hidden sub-layers. ' +
+          'Much bigger, but the drawing is complete.',
+      },
+    },
+    hiddenCheck,
+    el('span', { class: 'pr-inline-label', text: 'linework' }),
+  );
+
+  const dxfHint = el('span', { class: 'pr-size-hint' });
+  const dxfBtn = el(
+    'button',
+    { class: 'pr-btn', attrs: { type: 'button', title: 'Export layered DXF (AutoCAD 2018) + rasters, as a zip' } },
+    icon('download'),
+    el('span', { text: 'Export DXF' }),
+  );
+
+  disposers.push(on(scaleSelect, 'change', updateDxfHint));
+  disposers.push(on(unitsSelect, 'change', updateDxfHint));
+  disposers.push(on(dxfBtn, 'click', () => void runDxfExport()));
+
+  /** Ground size of the page at the chosen scale — the fastest way to spot a wrong one. */
+  function updateDxfHint(): void {
+    const doc = store.doc;
+    if (!doc) {
+      dxfHint.textContent = '';
+      return;
+    }
+    const perPt = (PT_TO_MM * Number(scaleSelect.value)) / (unitsSelect.value === 'm' ? 1000 : 1);
+    const w = doc.pageSize.width * perPt;
+    const h = doc.pageSize.height * perPt;
+    const digits = w < 100 ? 1 : 0;
+    dxfHint.textContent = `${w.toFixed(digits)} × ${h.toFixed(digits)} ${unitsSelect.value}`;
+  }
+
+  async function runDxfExport(): Promise<void> {
+    const doc = store.doc;
+    const project = store.project;
+    if (!doc || !project) {
+      store.setStatus('Open a PDF before exporting DXF');
+      return;
+    }
+    const request: DxfExportRequest = {
+      scaleDenominator: Number(scaleSelect.value) || 1,
+      units: unitsSelect.value === 'm' ? 'm' : 'mm',
+      includeHiddenStrokes: hiddenCheck.checked,
+      imageDpi: Number(dpiSelect.value) || 150,
+    };
+    if (cb.onExportDxf) {
+      cb.onExportDxf(request);
+      return;
+    }
+
+    // No owner took it: do it here. The module is imported lazily so the DXF
+    // writer and fflate stay out of the initial bundle.
+    dxfBtn.disabled = true;
+    store.setBusy(true, 0);
+    store.setStatus('Exporting DXF…');
+    try {
+      const { exportDxfZip } = await import('../export/dxfExport');
+      const { blob, result, filename } = await exportDxfZip(doc, project, {
+        ...request,
+        onProgress: (fraction) => store.setBusy(true, fraction),
+      });
+      downloadBlob(blob, filename);
+      store.setStatus(
+        `Saved ${filename} — ${result.stats.layers} layers, ` +
+          `${result.stats.entities.toLocaleString()} entities` +
+          (result.images.length > 0 ? `, ${result.images.length} raster(s)` : ''),
+      );
+    } catch (err) {
+      store.setStatus(`DXF export failed: ${String(err)}`);
+    } finally {
+      store.setBusy(false);
+      dxfBtn.disabled = false;
+    }
+  }
+
   /* --- status --------------------------------------------------------- */
   const docLabel = el('span', { class: 'pr-doc-label', text: 'no document' });
   const status = el('span', { class: 'pr-status' });
@@ -246,6 +378,15 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       sizeHint,
     ),
     el('div', { class: 'pr-topbar-group' }, pdfDpiSelect, exportPdfBtn),
+    el(
+      'div',
+      { class: 'pr-topbar-group' },
+      scaleSelect,
+      unitsSelect,
+      hiddenLabel,
+      dxfBtn,
+      dxfHint,
+    ),
     progress,
     fileInput,
     importInput,
@@ -259,10 +400,12 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
           ? `${doc.pageSize.width.toFixed(0)} × ${doc.pageSize.height.toFixed(0)} pt · ${doc.layers.length} layers · ${doc.items.length.toLocaleString()} items`
           : 'no document';
         updateSizeHint();
+        updateDxfHint();
       } else if (event === 'ui') {
         presetSelect.value = state.presetId;
         dpiSelect.value = String(state.dpi);
         updateSizeHint();
+        updateDxfHint();
       } else if (event === 'status') {
         status.textContent = state.status;
         progress.hidden = !state.busy;
