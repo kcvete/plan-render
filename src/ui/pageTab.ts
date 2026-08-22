@@ -547,7 +547,7 @@ export function createAnnotationPanel(store: Store): AnnotationPanel {
 
   function buildRows(): void {
     const entries = allEntries();
-    const keys = entries.map((e) => e.key).join(' ');
+    const keys = entries.map((e) => e.key).join('\u0000');
     if (keys === builtRowKeys) return;
     builtRowKeys = keys;
     clear(rowsBox);
