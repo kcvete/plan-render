@@ -22,6 +22,7 @@ import { loadPlanDocument } from './core/loadPdf';
 import { configurePdfWorker, PDFJS_ASSETS } from './core/pdfWorker';
 import { createProject, parseProject, retargetProject, serializeProject } from './core/project';
 import { getTextureThumbnailData, toDataUrl } from './assets';
+import { onImportedAssetsChanged } from './assets/imported';
 import { generateTexture } from './assets/textures';
 import { generateTreeSprites } from './assets/sprites';
 import { createCanvas, exportPngWith, PlanRenderer, setAssetProvider, type AnyCanvas } from './engine';
@@ -235,12 +236,21 @@ const persistence = createPersistence({ disabled: FRESH });
  * Every history commit schedules a debounced write. The payload is a thunk, so
  * a slider that commits fifty projects in a second serialises the *last* one,
  * once, and grabs the thumbnail from a canvas that has settled.
+ *
+ * The thunk runs a second after the commit that queued it, by which time the
+ * app may have moved on to another PDF — so it re-checks that the document it
+ * is about to serialise is still the one this job was filed under. Without that
+ * guard, opening a second plan wrote the second plan's project into the *first*
+ * plan's session record, and reopening the first restored the wrong styling.
+ * `openPdf` clears `docHash` before it touches the panel, which is the other
+ * half of the same fix.
  */
-panel.store.onCommit(() => {
-  if (!docHash) return;
-  persistence.scheduleSave(docHash, () => {
+function scheduleSessionSave(): void {
+  const jobHash = docHash;
+  if (!jobHash) return;
+  persistence.scheduleSave(jobHash, () => {
     const current = panel.store.project;
-    if (!current || !doc) return null;
+    if (!current || !doc || docHash !== jobHash) return null;
     return {
       project: serializeProject(current, doc),
       thumb: thumbnailFrom(panel.canvas),
@@ -248,6 +258,29 @@ panel.store.onCommit(() => {
       name: docName,
     };
   });
+}
+
+panel.store.onCommit(scheduleSessionSave);
+
+/**
+ * Imported art is the one asset whose pixels can change while its id does not:
+ * re-importing a file with a different seamless mode, or deleting it, leaves
+ * `custom:<hash>` exactly as it was (`src/assets/imported.ts` says so in its
+ * header, and the picker relies on it).
+ *
+ * The engine's asset cache listens for the same broadcast and drops its
+ * `custom:` entries — but the *layer* raster cache is keyed on serialized style
+ * content, which has not changed, so the plan kept showing the old (or the
+ * deleted) art until some unrelated edit happened to invalidate that layer.
+ * Nothing else clears it: `clearLayerCache` is otherwise only reachable through
+ * the automation API. So drop the rasters and repaint.
+ */
+onImportedAssetsChanged(() => {
+  renderer?.clearLayerCache();
+  // The engine hears the same broadcast as a DOM event, and `emit()` runs the
+  // direct subscribers *first* — so repaint on the next microtask, by which
+  // time `engine/assets.ts` has actually evicted the stale `custom:` bitmaps.
+  queueMicrotask(() => void renderNow());
 });
 
 // A reload or a closed tab must not lose the last second of edits.
@@ -313,10 +346,39 @@ async function resumeSession(hash: string): Promise<void> {
 /* Loading                                                            */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Open a PDF, hand the panel the new document, and file it in the session store.
+ *
+ * The autosave handshake around {@link loadDocument} is the point of this
+ * wrapper. `docHash` is what a queued save is filed under, and every `panel.*`
+ * call in the load commits — so the load has to (a) land the previous
+ * document's outstanding write first and (b) stop accepting saves until the new
+ * hash is in place. Without that, opening a second plan wrote the second one's
+ * project into the *first* one's record and quietly destroyed its styling.
+ */
 export async function openPdf(
   source: ArrayBuffer | string,
   label = 'document',
   opts: { restore?: boolean } = {},
+): Promise<PlanDocument> {
+  await persistence.flush();
+  const previousHash = docHash;
+  const previousDoc = doc;
+  docHash = null;
+  try {
+    return await loadDocument(source, label, opts);
+  } catch (err) {
+    // The open failed before it replaced anything: the old plan is still on
+    // screen, so it must keep autosaving under its own hash.
+    if (doc === previousDoc) docHash = previousHash;
+    throw err;
+  }
+}
+
+async function loadDocument(
+  source: ArrayBuffer | string,
+  label: string,
+  opts: { restore?: boolean },
 ): Promise<PlanDocument> {
   configurePdfWorker();
   const t0 = performance.now();
@@ -367,6 +429,9 @@ export async function openPdf(
 
   docHash = hash;
   docName = label;
+  // Saves were suppressed for the whole load (see `openPdf`), so the state we
+  // landed on — a preset or a restored session — has nothing queued behind it.
+  scheduleSessionSave();
   void persistence.rememberDocument(hash, label, keep);
   document.body.dataset.session = restored ? 'restored' : 'fresh';
 

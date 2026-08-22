@@ -11,7 +11,14 @@
  */
 
 import { embedProjectAssets } from '../assets/imported';
-import { parseProject, retargetProject, serializeProject, type RetargetResult } from '../core/project';
+import {
+  DEFAULT_SCALE_DENOMINATOR,
+  parseProject,
+  planScale,
+  retargetProject,
+  serializeProject,
+  type RetargetResult,
+} from '../core/project';
 import { exportLayeredPdfReport } from '../export/pdfExport';
 import type { Project } from '../types';
 import { downloadBlob, el, icon, on } from './dom';
@@ -355,21 +362,50 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     ).toLocaleString()} px`;
   }
 
-  /* --- DXF export ------------------------------------------------------ */
+  /* --- plan scale + DXF export ----------------------------------------- */
 
+  /**
+   * The plan's scale. Not a DXF setting despite sitting in that group: it is
+   * `project.scale`, so it also sets what the printed scale bar says and how
+   * long it is drawn. Leaving it write-only into the DXF request was a real
+   * defect — one UI state exported a DXF at 1:1000 and a PNG reading "M 1:500".
+   */
   const scaleSelect = el('select', {
     class: 'pr-select',
-    attrs: { title: 'Plan scale — 1:500 means one paper mm is 500 mm on the ground' },
+    attrs: {
+      title:
+        'Plan scale — 1:500 means one paper mm is 500 mm on the ground.\n' +
+        'Sets the scale bar on the drawing as well as the DXF.',
+    },
   });
-  for (const denominator of SCALE_PRESETS) {
-    scaleSelect.appendChild(
-      el('option', {
-        text: denominator === 1 ? '1:1' : `1:${denominator}`,
-        attrs: { value: denominator },
-      }),
-    );
+  for (const denominator of SCALE_PRESETS) scaleSelect.appendChild(scaleOption(denominator));
+  // Until a project says otherwise — `syncScaleSelect` corrects it the moment
+  // one arrives, auto-detected value and all.
+  scaleSelect.value = String(DEFAULT_SCALE_DENOMINATOR);
+
+  /**
+   * A drawing is issued at whatever ratio its author chose, and
+   * `detectPlanScale` reads that off the sheet's own "M 1:xxx" label — so the
+   * project's scale is not necessarily one of {@link SCALE_PRESETS}. Give it an
+   * option of its own rather than leaving the select showing something else.
+   */
+  function ensureScaleOption(denominator: number): void {
+    const options = [...scaleSelect.options];
+    if (options.some((o) => Number(o.value) === denominator)) return;
+    const after = options.find((o) => Number(o.value) > denominator) ?? null;
+    scaleSelect.insertBefore(scaleOption(denominator), after);
   }
-  scaleSelect.value = '500';
+
+  /** Show what the project actually carries — including an auto-detected scale. */
+  function syncScaleSelect(): void {
+    const project = store.project;
+    if (!project) return;
+    const denominator = planScale(project).denominator;
+    if (Number(scaleSelect.value) === denominator) return;
+    ensureScaleOption(denominator);
+    scaleSelect.value = String(denominator);
+    updateDxfHint();
+  }
 
   const unitsSelect = el('select', {
     class: 'pr-select',
@@ -414,7 +450,14 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     el('span', { text: 'Export DXF' }),
   );
 
-  disposers.push(on(scaleSelect, 'change', updateDxfHint));
+  disposers.push(
+    on(scaleSelect, 'change', () => {
+      // Into the project, not just into the export request: the scale bar and
+      // the DXF have to agree about how big the ground is.
+      store.setScaleDenominator(Number(scaleSelect.value) || 1);
+      updateDxfHint();
+    }),
+  );
   disposers.push(on(unitsSelect, 'change', updateDxfHint));
   disposers.push(on(dxfBtn, 'click', () => void runDxfExport()));
 
@@ -440,7 +483,9 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
       return;
     }
     const request: DxfExportRequest = {
-      scaleDenominator: Number(scaleSelect.value) || 1,
+      // From the project, not the widget: they are kept in step, and the
+      // project is what the scale bar in the PNG/PDF was drawn from.
+      scaleDenominator: planScale(project).denominator,
       units: unitsSelect.value === 'm' ? 'm' : 'mm',
       includeHiddenStrokes: hiddenCheck.checked,
       imageDpi: Number(dpiSelect.value) || 150,
@@ -538,6 +583,8 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
           : 'no document';
         updateSizeHint();
         updateDxfHint();
+      } else if (event === 'project') {
+        syncScaleSelect();
       } else if (event === 'ui') {
         presetSelect.value = state.presetId;
         dpiSelect.value = String(state.dpi);
@@ -567,6 +614,13 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
 /* ------------------------------------------------------------------ */
 /* Small local widgets                                                  */
 /* ------------------------------------------------------------------ */
+
+function scaleOption(denominator: number): HTMLOptionElement {
+  return el('option', {
+    text: denominator === 1 ? '1:1' : `1:${denominator}`,
+    attrs: { value: denominator },
+  });
+}
 
 /** Platform modifier glyph, for the shortcut hints in the button tooltips. */
 const MOD =

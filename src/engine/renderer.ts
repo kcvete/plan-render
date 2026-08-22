@@ -63,6 +63,7 @@ import {
   TEXTURE_TILE_PT,
   getTexture,
   getTreeSprites,
+  passTextureSeed,
   peekTexture,
   peekTreeSprites,
   resolveTintMode,
@@ -1167,8 +1168,7 @@ export class PlanRenderer implements Renderer {
       let texture: ImageBitmap | null = null;
       if (style.fill.mode === 'texture') {
         const size = textureSizeFor(scale, style.fill.scale);
-        // Seeded per pass, so two rules on one layer get different mottling.
-        const seed = hashString(pass.key) ^ 0x51ed;
+        const seed = passTextureSeed(pass.key);
         // While interacting, any already-generated resolution of this texture
         // will do — synthesising a new 2048² tile per zoom bucket takes
         // hundreds of ms. The exact size is requested in the background and the
@@ -1432,7 +1432,7 @@ export class PlanRenderer implements Renderer {
         const promote = paintsSourceOver(style) && this.directWorkFor(prep) >= DIRECT_CACHE_MIN_WORK;
         if (!promote) {
           setPageTransform(ctx, geom);
-          this.paintLayer(ctx, prep, geom);
+          this.paintLayer(ctx, prep, geom, prepared.preview);
           if (this.profileSync) flushCtx(ctx);
           entry.paintMs = now() - t0;
           // A style edit can take a pass under the threshold (hide its text,
@@ -1455,7 +1455,7 @@ export class PlanRenderer implements Renderer {
           rctx.lineJoin = 'round';
           rctx.lineCap = 'round';
           setPageTransform(rctx, geom);
-          this.paintLayer(rctx, prep, geom);
+          this.paintLayer(rctx, prep, geom, prepared.preview);
           resetCtx(rctx);
           if (this.profileSync) flushCtx(rctx);
         }
@@ -1489,7 +1489,7 @@ export class PlanRenderer implements Renderer {
         bctx.lineJoin = 'round';
         bctx.lineCap = 'round';
         setPageTransform(bctx, geom);
-        this.paintLayer(bctx, prep, geom);
+        this.paintLayer(bctx, prep, geom, prepared.preview);
         resetCtx(bctx);
         if (this.profileSync) flushCtx(bctx);
         const t1 = now();
@@ -1716,7 +1716,7 @@ export class PlanRenderer implements Renderer {
     return built;
   }
 
-  private paintLayer(ctx: Ctx2D, prep: LayerPrep, geom: TileGeom): void {
+  private paintLayer(ctx: Ctx2D, prep: LayerPrep, geom: TileGeom, preview = false): void {
     const style = prep.style;
 
     let pattern: CanvasPattern | null = null;
@@ -1746,7 +1746,12 @@ export class PlanRenderer implements Renderer {
     // flashes the bare ground it replaced.
     if (prep.symbols.placements.length > 0 || prep.symbols.floors.length > 0) {
       setPageTransform(ctx, geom);
-      drawSymbols(ctx, prep.symbols, style.symbols, prep.sprites, { drawShadows: true });
+      drawSymbols(ctx, prep.symbols, style.symbols, prep.sprites, {
+        drawShadows: true,
+        // Only a full-quality pass pre-warms the sprite resampling — see
+        // `warmSpriteResampling`. This is the pass that ends up in a file.
+        warm: !preview,
+      });
     }
   }
 

@@ -30,7 +30,7 @@
 
 import { detectCircle, replayPath } from '../core/path';
 import { PathCmd, type PathData, type PlanItem, type SymbolStyle, type TreeSprite } from '../types';
-import type { Ctx2D } from './canvas';
+import { createCanvas, get2d, type Ctx2D } from './canvas';
 import { sameColor } from './color';
 import { hashInts, mulberry32, rngFor, signed } from './rng';
 
@@ -562,6 +562,101 @@ function jitterFor(p: SymbolPlacement, symbols: SymbolStyle, variants: number): 
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Resample warm-up                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Side of the throwaway canvas {@link warmSpriteResampling} blits into. Only
+ * the destination *size* of each blit matters, not where it lands, so this is
+ * as small as it can be while still being a canvas the browser accelerates.
+ */
+const WARM_SCRATCH_PX = 64;
+
+/**
+ * Sprite draws already warmed: bitmap set -> placement plan -> the style
+ * fields that decide a draw's destination size. A `WeakMap` on both object
+ * keys, so a set or a plan that falls out of its cache takes its entry with it.
+ */
+const warmedDraws = new WeakMap<readonly TreeSprite[], WeakMap<SymbolPlan, Set<string>>>();
+
+/** Everything outside `plan` that moves a placement's destination size. */
+function warmKey(symbols: SymbolStyle): string {
+  return `${symbols.scale}|${symbols.seed}|${symbols.scaleJitter}|${symbols.shadow.blur}`;
+}
+
+/**
+ * Replay every sprite blit this plan will make, once, into a throwaway canvas.
+ *
+ * Chromium caches the resampled copy of a bitmap **per destination size**, and
+ * the pass that has to *build* an entry rasterises a few units per channel
+ * differently from every pass that then reuses it. A canopy is a 512² bitmap
+ * drawn 30 px across, so every one of the thousands of placements here is a
+ * distinct, hard minification and a distinct cache entry.
+ *
+ * Nobody notices while panning. It mattered at export, because the first PNG a
+ * user saves is normally also the first thing that ever drew those sprites at
+ * that resolution: the file they downloaded then matched no later export of the
+ * same untouched project — `npm run test:history`'s `control:` assertion (two
+ * exports of one state are bit-identical) failed on exactly this, tree canopies
+ * only, max channel delta 28.
+ *
+ * The warm-up has to replay the *real* sizes. Blitting each bitmap down a
+ * halving ladder instead only builds the entries near full size and left the
+ * deep minification the canopies actually use just as cold (measured: delta 28
+ * -> 23); a small warm-up tile of the page reaches only the placements inside
+ * it (28 -> 19). Replaying every placement takes it to zero.
+ *
+ * It is not extra work so much as work moved: the resamples happen once either
+ * way, and doing them into a 64² scratch canvas skips the fill the real pass
+ * would have paid for them. The memo keeps it to once per set + plan + style,
+ * i.e. the same rhythm as synthesising the sprites in the first place. Rotation
+ * is deliberately left out — it does not enter the cache key, and the measured
+ * result is bit-identical without it.
+ *
+ * Only full-quality passes ask for it (`options.warm`). A preview frame may be
+ * showing 5% of the plan, and warming all 11k placements for it would be work
+ * the frame does not need — the drift is invisible on screen, and every path
+ * that produces a *file* runs at full quality.
+ */
+function warmSpriteResampling(
+  plan: SymbolPlan,
+  symbols: SymbolStyle,
+  sprites: readonly TreeSprite[],
+): void {
+  let byPlan = warmedDraws.get(sprites);
+  if (!byPlan) {
+    byPlan = new WeakMap();
+    warmedDraws.set(sprites, byPlan);
+  }
+  let done = byPlan.get(plan);
+  if (!done) {
+    done = new Set();
+    byPlan.set(plan, done);
+  }
+  const key = warmKey(symbols);
+  if (done.has(key)) return;
+  done.add(key);
+
+  const ctx = get2d(createCanvas(WARM_SCRATCH_PX, WARM_SCRATCH_PX));
+  const shadow = symbols.shadow;
+  for (const p of plan.placements) {
+    const j = jitterFor(p, symbols, sprites.length);
+    const sprite = sprites[j.variant] as TreeSprite;
+    const size = (j.radius * sprite.canopy.width) / sprite.radius;
+    ctx.drawImage(sprite.canopy, 0, 0, size, size);
+    const spread = 1 + Math.min(1.5, shadow.blur / Math.max(1, p.r));
+    ctx.drawImage(sprite.shadow, 0, 0, size * spread, size * spread);
+  }
+  // The blits are queued, not run. Reading a pixel back makes the context
+  // execute them, which is what actually fills the cache.
+  try {
+    ctx.getImageData(0, 0, 1, 1);
+  } catch {
+    /* readback unavailable — the blits are queued and will still run */
+  }
+}
+
 /**
  * Draw the sprites. `ctx` must already be in **page-pt space** (the renderer's
  * viewport transform applied), exactly like the vector painter.
@@ -571,9 +666,12 @@ export function drawSymbols(
   plan: SymbolPlan,
   symbols: SymbolStyle,
   sprites: readonly TreeSprite[],
-  options: { drawShadows: boolean },
+  options: { drawShadows: boolean; warm?: boolean },
 ): void {
   const shadow = symbols.shadow;
+  if (options.warm && plan.placements.length > 0 && sprites.length > 0) {
+    warmSpriteResampling(plan, symbols, sprites);
+  }
 
   // Forest floor: the polygon the sprites replace, washed in the shadow colour
   // so the gaps between crowns read as shaded ground rather than open meadow.

@@ -50,7 +50,16 @@ import type {
 
 export { legendEntries } from '../core/project';
 export type { LegendEntry } from '../types';
-import { TEXTURE_TILE_PT, getTexture, getTreeSprites, peekTexture, textureSizeFor } from './assets';
+import {
+  TEXTURE_TILE_PT,
+  getTexture,
+  getTreeSprites,
+  passTextureSeed,
+  peekTexture,
+  resolveTintMode,
+  textureSizeFor,
+  tintTexture,
+} from './assets';
 import { type AnyCanvas, type Ctx2D, createCanvas, get2d, resetCtx } from './canvas';
 
 /* ------------------------------------------------------------------ */
@@ -559,13 +568,30 @@ export function hasAnnotations(project: Project, doc: PlanDocument): boolean {
 /* ------------------------------------------------------------------ */
 
 /**
+ * A texture tile for a chip, and whether `fill.tint` is already in its pixels.
+ *
+ * The two suppliers below arrive at a tile by different routes — the renderer
+ * hands over the pass's own, which it tinted before painting with it; the
+ * exporters pull one out of the asset cache. Saying which is which is what
+ * stops {@link drawSwatch} tinting one of them twice.
+ */
+export interface SwatchTexture {
+  bitmap: ImageBitmap;
+  /** True when `fill.tint` has already been applied to `bitmap`. */
+  tinted: boolean;
+}
+
+/**
  * Where a swatch gets its texture / sprite art.
  *
  * The renderer already holds both for every pass it just painted, so on screen
  * a swatch costs nothing; the exporters ask the engine cache for them instead.
+ * Both routes must land on the *same* tile: a chip is a sample of the area it
+ * names, so it wants that pass's noise instance at that pass's tint, not a
+ * lookalike.
  */
 export interface SwatchAssets {
-  texture(entry: LegendEntry): ImageBitmap | null;
+  texture(entry: LegendEntry): SwatchTexture | null;
   sprite(entry: LegendEntry): TreeSprite | null;
 }
 
@@ -574,13 +600,21 @@ export const EMPTY_SWATCH_ASSETS: SwatchAssets = {
   sprite: () => null,
 };
 
-/** Build a resolver over already-prepared per-pass assets, keyed by pass key. */
+/**
+ * Build a resolver over already-prepared per-pass assets, keyed by pass key.
+ *
+ * `LayerPrep.texture` is the tile the pass was painted with, `fill.tint`
+ * included — hence `tinted: true`.
+ */
 export function swatchAssetsFromPasses(
   passes: readonly { key: string; texture: ImageBitmap | null; sprites: readonly TreeSprite[] }[],
 ): SwatchAssets {
   const byKey = new Map(passes.map((p) => [p.key, p]));
   return {
-    texture: (entry) => byKey.get(entry.key)?.texture ?? null,
+    texture: (entry) => {
+      const bitmap = byKey.get(entry.key)?.texture;
+      return bitmap ? { bitmap, tinted: true } : null;
+    },
     sprite: (entry) => byKey.get(entry.key)?.sprites[0] ?? null,
   };
 }
@@ -591,23 +625,39 @@ export function swatchAssetsFromPasses(
  * Used by the exporters, which have no `Prepared` to borrow from. Textures are
  * requested at a swatch-sized resolution — a legend chip is 35 pt across, so a
  * 2048² ground tile would be a 16 MB detour for 40 pixels of visible pattern.
+ *
+ * The *recipe* has to match what the plan was painted with, though, or the
+ * exported legend stops agreeing with the exported drawing (and with the
+ * legend on screen). That means this pass's seed, via
+ * {@link passTextureSeed} — a fixed `seed: 1` here was a different noise
+ * instance — and `fill.tint` applied here rather than left to `drawSwatch`'s
+ * flat overlay, which is a different operation from the palette re-tint the
+ * renderer uses. `entry.key` is the pass key, which is exactly what both
+ * resolvers key on.
  */
 export async function loadSwatchAssets(
   entries: readonly LegendEntry[],
   pxPerPt = 4,
 ): Promise<SwatchAssets> {
-  const textures = new Map<string, ImageBitmap>();
+  const textures = new Map<string, SwatchTexture>();
   const sprites = new Map<string, TreeSprite>();
   for (const entry of entries) {
     const style = entry.style;
     if (style.fill.mode === 'texture') {
       const req = {
         kind: style.fill.textureId,
-        seed: 1,
+        seed: passTextureSeed(entry.key),
         size: textureSizeFor(pxPerPt, style.fill.scale),
       };
       try {
-        textures.set(entry.key, peekTexture(req) ?? (await getTexture(req)));
+        const base = peekTexture(req) ?? (await getTexture(req));
+        // Cheap at chip resolution: `size` here is a few hundred px a side, not
+        // the 2048² the plan itself is painted with.
+        const bitmap =
+          style.fill.tint > 0
+            ? await tintTexture(base, style.fill.color, style.fill.tint, resolveTintMode(style.fill))
+            : base;
+        textures.set(entry.key, { bitmap, tinted: true });
       } catch {
         /* a missing texture must not lose the legend */
       }
@@ -792,16 +842,21 @@ export function drawSwatch(ctx: Ctx2D, swatch: AnnotSwatch, assets: SwatchAssets
     ctx.fillStyle = fill.color;
     ctx.fillRect(x, y, w, h);
   } else if (fill.mode === 'texture') {
-    const bitmap = assets.texture(swatch.entry);
+    const texture = assets.texture(swatch.entry);
     ctx.globalAlpha = (swatch.alpha ?? 1) * fill.opacity;
-    if (bitmap) {
+    if (texture) {
+      const bitmap = texture.bitmap;
       // One tile covers TEXTURE_TILE_PT × scale page pt, so the chip shows the
       // pattern at exactly the size it has on the plan.
       const tilePt = Math.max(1, TEXTURE_TILE_PT * Math.max(0.05, fill.scale));
       const sw = Math.min(bitmap.width, Math.max(2, (w / tilePt) * bitmap.width));
       const sh = Math.min(bitmap.height, Math.max(2, (h / tilePt) * bitmap.height));
       ctx.drawImage(bitmap, 0, 0, sw, sh, x, y, w, h);
-      if (fill.tint > 0) {
+      // Only for a tile that has not been through `fill.tint` already. Both
+      // suppliers now hand over a tinted one; this stays for anything that
+      // supplies a raw tile, and applying it on top of a tinted tile is what
+      // made the on-screen chip a different colour from the exported one.
+      if (!texture.tinted && fill.tint > 0) {
         ctx.globalAlpha = (swatch.alpha ?? 1) * fill.opacity * fill.tint;
         ctx.fillStyle = fill.color;
         ctx.fillRect(x, y, w, h);

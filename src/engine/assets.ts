@@ -24,6 +24,7 @@ import { LruCache } from '../core/lru';
 import type { AssetProvider, FillStyle, SpriteRequest, TextureRequest, TreeSprite } from '../types';
 import { createCanvas, get2d, resetCtx } from './canvas';
 import { generateTextureFallback, generateTreeSpritesFallback } from './fallbackAssets';
+import { hashString } from './rng';
 
 const fallbackProvider: AssetProvider = {
   generateTexture: generateTextureFallback,
@@ -100,6 +101,18 @@ function dropImportedEntries(): void {
 
 if (typeof globalThis.addEventListener === 'function') {
   globalThis.addEventListener(ASSETS_CHANGED_EVENT, dropImportedEntries);
+}
+
+/**
+ * Noise seed for one pass's fill texture.
+ *
+ * Seeded per *pass*, so two colour sub-rules on one layer get different
+ * mottling. It lives here rather than in the renderer because the legend has to
+ * ask for the identical instance: a chip is meant to be a sample of the area it
+ * names, and a different seed makes it a different piece of cloth.
+ */
+export function passTextureSeed(passKey: string): number {
+  return hashString(passKey) ^ 0x51ed;
 }
 
 export function getTexture(req: TextureRequest): Promise<ImageBitmap> {

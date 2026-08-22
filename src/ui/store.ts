@@ -431,6 +431,11 @@ export class Store {
     const next: Project = { ...project, clip: mergeStyle(project.clip ?? defaultClip(), patch) };
     this.state = { ...this.state, project: next };
     this.emit('project');
+    this.commit(next, 'push', {
+      key: coalesceKey('clip', patch),
+      label: `clip ${patchLabel(patch)}`,
+      coalesce: opts.continuous === true,
+    });
     this.schedule(opts.continuous === true);
   }
 
@@ -452,6 +457,11 @@ export class Store {
     const next: Project = { ...project, annotations: mergeStyle(base, patch) };
     this.state = { ...this.state, project: next };
     this.emit('project');
+    this.commit(next, 'push', {
+      key: coalesceKey('annotations', patch),
+      label: patchLabel(patch),
+      coalesce: opts.continuous === true,
+    });
     this.schedule(opts.continuous === true);
   }
 
@@ -459,9 +469,11 @@ export class Store {
   setScaleDenominator(denominator: number): void {
     const project = this.state.project;
     if (!project || !Number.isFinite(denominator) || denominator <= 0) return;
+    if (project.scale?.denominator === denominator && project.scale.detected === false) return;
     const next: Project = { ...project, scale: { denominator, detected: false } };
     this.state = { ...this.state, project: next };
     this.emit('project');
+    this.commit(next, 'push', { key: 'scale', label: `scale 1:${denominator}` });
     this.schedule(false);
   }
 

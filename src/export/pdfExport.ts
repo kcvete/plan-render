@@ -87,6 +87,7 @@ import {
   type AnnotSwatch,
   type SwatchAssets,
 } from '../engine/annotations';
+import { buildClipSource } from '../engine/clip';
 import type {
   BlendMode,
   EffectStyle,
@@ -235,7 +236,21 @@ export async function exportLayeredPdfReport(
   // a flat rect covers the plain case and one JPEG covers everything else
   // (paper texture, page-wide grain, vignette).
   const bg = project.background;
-  if (bg.mode === 'color' && bg.grain === 0 && bg.vignette === 0) {
+  const plainPaper = bg.mode === 'color' && bg.grain === 0 && bg.vignette === 0;
+  // …but the flat rect is only equivalent to the render when the render would
+  // have put nothing *else* on the sheet, and the site shadow is exactly that:
+  // a page-level element cast by the clip mask, painted between the paper and
+  // the first layer. It cannot come back later either — every per-layer raster
+  // below is rendered with `transparent: true`, which suppresses it. So a plain
+  // paper plus a clip that casts a shadow has to take the raster branch.
+  // Reachable with what ships: the `flat` preset is colour / grain 0 /
+  // vignette 0, and `defaultClip()` turns its shadow on.
+  const clipShadowSource = buildClipSource(doc, project);
+  const castsSiteShadow =
+    clipShadowSource !== null &&
+    clipShadowSource.shadow !== null &&
+    clipShadowSource.mode !== 'outside';
+  if (plainPaper && !castsSiteShadow) {
     body.push(`${rgOps(grade(bg.color))} rg`, `0 0 ${num(W)} ${num(H)} re f`);
   } else {
     const scale = fitScale(dpi / 72, W, H, maxRasterPixels);
