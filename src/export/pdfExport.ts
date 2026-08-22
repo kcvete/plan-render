@@ -87,7 +87,9 @@ import {
   type AnnotSwatch,
   type SwatchAssets,
 } from '../engine/annotations';
+import { throwIfAborted } from '../engine/canvas';
 import { buildClipSource } from '../engine/clip';
+import { clamp01, parseHex, type Rgb } from '../engine/color';
 import type {
   BlendMode,
   EffectStyle,
@@ -1349,22 +1351,8 @@ function winAnsiHex(s: string): string {
 /* Colour + post grade                                                 */
 /* ------------------------------------------------------------------ */
 
-interface Rgb {
-  r: number;
-  g: number;
-  b: number;
-}
-
 function rgOps(c: Rgb): string {
   return `${num(c.r / 255)} ${num(c.g / 255)} ${num(c.b / 255)}`;
-}
-
-function parseHex(hex: string): Rgb {
-  const v = hex.trim().replace(/^#/, '');
-  const full = v.length === 3 ? v[0] + v[0] + v[1] + v[1] + v[2] + v[2] : v;
-  const n = Number.parseInt(full.slice(0, 6), 16);
-  if (!Number.isFinite(n)) return { r: 0, g: 0, b: 0 };
-  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
 }
 
 /**
@@ -1393,10 +1381,6 @@ function createGrader(post: PostStyle): (hex: string) => Rgb {
     cache.set(hex, c);
     return c;
   };
-}
-
-function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1667,6 +1651,3 @@ function fitScale(scale: number, w: number, h: number, maxPixels: number): numbe
   return scale * Math.sqrt(maxPixels / px);
 }
 
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-}

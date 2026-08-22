@@ -152,6 +152,11 @@ export function yieldToEventLoop(): Promise<void> {
   });
 }
 
+/**
+ * The one abort throw for the whole app -- renders and both exporters. The
+ * message is deliberately neutral: callers key on `err.name === 'AbortError'`,
+ * and a DXF export reporting "render aborted" was just confusing.
+ */
 export function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw new DOMException('render aborted', 'AbortError');
+  if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
 }

@@ -72,7 +72,8 @@ import {
   swatchIsFlat,
   type AnnotShape,
 } from '../engine/annotations';
-import { canvasToBlob, type AnyCanvas } from '../engine/canvas';
+import { canvasToBlob, throwIfAborted, type AnyCanvas } from '../engine/canvas';
+import { clamp01 } from '../engine/color';
 import {
   DxfWriter,
   INSUNITS,
@@ -1690,9 +1691,6 @@ function hex6(rgb: number): string {
   return (rgb & 0xffffff).toString(16).padStart(6, '0');
 }
 
-function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
 
 function isRoundEnough(rx: number, ry: number): boolean {
   const m = Math.max(rx, ry);
@@ -1803,6 +1801,3 @@ function fileBase(name: string): string {
   return slug === '' ? 'plan' : slug;
 }
 
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-}

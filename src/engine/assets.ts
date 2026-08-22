@@ -23,6 +23,7 @@
 import { LruCache } from '../core/lru';
 import type { AssetProvider, FillStyle, SpriteRequest, TextureRequest, TreeSprite } from '../types';
 import { createCanvas, get2d, resetCtx } from './canvas';
+import { clamp01 } from './color';
 import { generateTextureFallback, generateTreeSpritesFallback } from './fallbackAssets';
 import { hashString } from './rng';
 
@@ -296,11 +297,12 @@ function hslToRgb(h: number, s: number, l: number): Rgb {
   return [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3)];
 }
 
-function clamp01(x: number): number {
-  return x < 0 ? 0 : x > 1 ? 1 : x;
-}
-
-function parseHex(hex: string): Rgb {
+/**
+ * `#rrggbb` -> components in 0..1. Named apart from `color.ts#parseHex`, which
+ * is the same file tree but returns an `{r,g,b}` object in 0..255 -- the two
+ * used to share a name and a directory, which made every call site ambiguous.
+ */
+function parseHexUnit(hex: string): Rgb {
   const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return [0.5, 0.5, 0.5];
   let h = m[1] as string;
@@ -390,7 +392,7 @@ export async function tintTexture(
   const img = ctx.getImageData(0, 0, base.width, base.height);
   const data = img.data;
   const from = meanColor(data, base.width, base.height);
-  const to = parseHex(color);
+  const to = parseHexUnit(color);
   const k = Math.max(0, Math.min(1, amount));
   const texel: Rgb = [0, 0, 0];
 

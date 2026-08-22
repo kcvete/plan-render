@@ -20,7 +20,7 @@ import type {
   TreeSprite,
 } from '../types';
 import { createCanvas, get2d } from './canvas';
-import { mixRgb, parseHex } from './color';
+import { clamp01, mixRgb, parseHex } from './color';
 import { fbm2D } from './noise';
 import { hashInts, mulberry32 } from './rng';
 
@@ -255,9 +255,6 @@ function scratch(u: number, v: number, seed: number): number {
   return Math.min(1, acc);
 }
 
-function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
 
 /* ------------------------------------------------------------------ */
 /* Tree sprites                                                        */
