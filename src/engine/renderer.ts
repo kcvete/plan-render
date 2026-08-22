@@ -502,12 +502,17 @@ export class PlanRenderer implements Renderer {
         items: split.base,
       });
       for (const rule of rules) {
+        const ruleStyle = ruleLayerStyle(style, rule);
+        // A rule can mute itself the same way a layer can — the items it
+        // claimed stay claimed, so muting a rule hides them rather than
+        // dropping them back into the base pass.
+        if (!ruleStyle.visible || ruleStyle.opacity <= 0) continue;
         passes.push({
           layerId,
           ruleId: rule.id,
           key: `${layerId}|#${rule.id}`,
           rulesKey,
-          style: ruleLayerStyle(style, rule),
+          style: ruleStyle,
           items: split.byRule.get(rule.id) ?? [],
         });
       }
