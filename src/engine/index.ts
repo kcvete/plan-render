@@ -13,7 +13,13 @@ export { setAssetProvider, usingFallbackAssets, clearAssetCache, TEXTURE_TILE_PT
 export { generateTextureFallback, generateTreeSpritesFallback } from './fallbackAssets';
 export { planSymbols, type SymbolPlan, type SymbolPlacement } from './symbols';
 export { planTiles, planBands, type Tile, type TilePlan, type BandPlan } from './tiles';
-export { computeClosedFlags, paintLayerItems, strokeUsesSourceColor, type LayerPaintStats } from './layerPaint';
+export {
+  computeClosedFlags,
+  computeLooseClosedFlags,
+  paintLayerItems,
+  strokeUsesSourceColor,
+  type LayerPaintStats,
+} from './layerPaint';
 export { createBlurBackend, type BlurBackend } from './blur';
 export { supportsStreamingPng, encodePngStreaming } from './png';
 export { applyPostToImageData, isIdentityPost } from './post';

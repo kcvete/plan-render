@@ -29,12 +29,14 @@ import {
   firstMatchingRule,
   layerRules,
   paintOrder,
+  patchRuleStyle,
   resolveFillOverride,
   ruleLayerStyle,
   styleFor,
 } from '../core/project';
 import type {
   CreateRenderer,
+  DeepPartial,
   LayerRule,
   LayerStyle,
   PlanDocument,
@@ -255,6 +257,42 @@ function rulesMatchKey(rules: readonly LayerRule[]): string {
   return JSON.stringify(rules.map((r) => [r.id, r.match]));
 }
 
+/** Structural equality over the plain-data style trees. */
+function sameStyle(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => sameStyle(v, b[i]));
+  }
+  const ka = Object.keys(a as object);
+  const kb = Object.keys(b as object);
+  if (ka.length !== kb.length) return false;
+  return ka.every(
+    (k) =>
+      Object.hasOwn(b as object, k) &&
+      sameStyle((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  );
+}
+
+/**
+ * The rules that actually change how their items paint.
+ *
+ * `+ Rule` in the inspector's colour census creates a rule with an empty style
+ * patch, so `ruleLayerStyle` gives back the layer's own style — but *splitting*
+ * a layer is not free of consequence even when the styles agree: the claimed
+ * items are lifted out of the base pass and repainted after it, symbol planning
+ * is per-pass, and the grain/texture seed is keyed on the pass. Adding an inert
+ * rule would therefore change the frame. Dropping such a rule from the split
+ * keeps "add a rule, then edit it" pixel-stable until the first edit.
+ */
+function activeRules(style: LayerStyle, rules: readonly LayerRule[]): readonly LayerRule[] {
+  if (rules.length === 0) return rules;
+  const base = { ...style, rules: [] };
+  const kept = rules.filter((rule) => !sameStyle(ruleLayerStyle(style, rule), base));
+  return kept.length === rules.length ? rules : kept;
+}
+
 /** First matching rule wins; everything else falls through to the base pass. */
 function splitItemsByRule(items: readonly PlanItem[], rules: readonly LayerRule[]): RuleSplit {
   const byRule = new Map<string, PlanItem[]>();
@@ -268,6 +306,43 @@ function splitItemsByRule(items: readonly PlanItem[], rules: readonly LayerRule[
   return { base, byRule };
 }
 
+export interface SoloOptions {
+  /** `false` suppresses strokes — on the layer *and* on its rules. */
+  strokes?: boolean;
+  /**
+   * Narrow the render to a single {@link LayerPass}: `null` is the layer's base
+   * pass (everything no rule claimed), a rule id is that rule's pass, and
+   * `undefined` (the default) is the whole layer.
+   *
+   * The layered-PDF export needs this: a layer whose *rule* asks for a texture
+   * or an inner shadow has to raster that pass on its own, while the rest of
+   * the layer stays live vector linework.
+   */
+  onlyPass?: string | null;
+}
+
+/**
+ * The rule list a solo render should carry.
+ *
+ * Muting a rule (`visible: false`) is not the same as deleting it: the items it
+ * claimed stay claimed, so they drop out of the render instead of falling back
+ * to the base style. That is exactly what isolating one pass needs — and a
+ * catch-all rule appended last mutes the base pass the same way.
+ */
+function soloRules(style: LayerStyle, opts: SoloOptions): LayerRule[] {
+  const rules = layerRules(style);
+  const hide: DeepPartial<LayerStyle> = { visible: false };
+  const noStrokes: DeepPartial<LayerStyle> = { stroke: { enabled: false } };
+  const out = rules.map((rule) => {
+    if (opts.onlyPass !== undefined && rule.id !== opts.onlyPass) return patchRuleStyle(rule, hide);
+    return opts.strokes === false ? patchRuleStyle(rule, noStrokes) : rule;
+  });
+  if (opts.onlyPass !== undefined && opts.onlyPass !== null) {
+    out.push({ id: '__base__', name: 'base', match: {}, style: hide });
+  }
+  return out;
+}
+
 /**
  * A copy of `project` in which only `layerId` paints, at full opacity and in
  * `normal` blend. Backs {@link PlanRenderer.renderLayerToCanvas}.
@@ -275,7 +350,7 @@ function splitItemsByRule(items: readonly PlanItem[], rules: readonly LayerRule[
 export function soloProject(
   project: Project,
   layerId: string,
-  opts: { strokes?: boolean } = {},
+  opts: SoloOptions = {},
 ): Project {
   const style = styleFor(project, layerId);
   const solo: LayerStyle = {
@@ -288,6 +363,7 @@ export function soloProject(
       blend: 'normal',
       enabled: opts.strokes === false ? false : style.stroke.enabled,
     },
+    rules: soloRules(style, opts),
   };
   const styles: Record<string, LayerStyle> = {};
   for (const [id, s] of Object.entries(project.styles)) {
@@ -422,7 +498,7 @@ export class PlanRenderer implements Renderer {
     project: Project,
     layerId: string,
     dpiOrOptions: number | RenderOptions,
-    opts: { strokes?: boolean } = {},
+    opts: SoloOptions = {},
   ): Promise<RenderResult> {
     const options: RenderOptions =
       typeof dpiOrOptions === 'number' ? { dpi: dpiOrOptions } : dpiOrOptions;
@@ -577,7 +653,7 @@ export class PlanRenderer implements Renderer {
       const style = styleFor(project, layerId);
       if (!style.visible || style.opacity <= 0) continue;
       const items = this.itemsFor(layerId);
-      const rules = layerRules(style);
+      const rules = activeRules(style, layerRules(style));
       if (rules.length === 0) {
         passes.push({ layerId, ruleId: null, key: layerId, rulesKey: '', style, items });
         continue;

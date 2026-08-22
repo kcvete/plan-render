@@ -14,9 +14,15 @@
  *    PDF path and text operators (`m l c h`, `w`, `d`, `RG`, `Tj`), not pixels,
  *    so they stay selectable and editable.
  *
+ * A layer is expanded into the same passes the renderer paints — the base style
+ * plus one per colour sub-rule (`LayerStyle.rules`) — and each pass is written
+ * on its own. That is what lets one layer keep its linework and labels as live
+ * vectors while a single rule inside it (the pond's water texture and inner
+ * shadow, say) goes out as a small raster.
+ *
  * Anything a vector cannot express — the procedural ground textures, feather,
  * drop shadows, layer grain, the tree sprites — is rendered by the engine into a
- * per-layer **alpha raster** and embedded as an image XObject. Each layer ends
+ * per-pass **alpha raster** and embedded as an image XObject. Each pass ends
  * up in one of three modes:
  *
  * | mode | what gets written |
@@ -25,12 +31,13 @@
  * | `hybrid` | textures/sprites as one raster image, strokes still vectors |
  * | `raster` | one image — the layer has effects that bleed past its geometry |
  *
- * Layer `opacity` and `blend` are deliberately *not* baked in: the layer is
- * rendered at opacity 1 in `normal` blend and re-composited through a PDF
- * `ExtGState` (`/ca`, `/CA`, `/BM`). That is smaller, it is editable, and it is
- * what the renderer itself does. Each layer's content goes into a
- * transparency-group form XObject so a group opacity behaves the way the
- * renderer's layer buffer does rather than fading each path separately.
+ * `opacity` and `blend` are deliberately *not* baked in: a pass is rendered at
+ * opacity 1 in `normal` blend and re-composited through a PDF `ExtGState`
+ * (`/ca`, `/CA`, `/BM`). That is smaller, it is editable, and it is what the
+ * renderer itself does. Each pass's content goes into a transparency-group form
+ * XObject so a group opacity behaves the way the renderer's pass buffer does
+ * rather than fading each path separately; all of a layer's forms sit inside
+ * that layer's one `/OC … BDC` block.
  *
  * Coordinates: PDF is y-up from the bottom-left, everything else in this
  * codebase is y-down from the top-left, so the page content opens with
@@ -49,10 +56,19 @@ import {
 } from 'pdf-lib';
 
 import { pathBounds } from '../core/path';
-import { paintOrder, resolveStrokeMode, styleFor } from '../core/project';
+import {
+  firstMatchingRule,
+  layerRules,
+  paintOrder,
+  resolveFillOverride,
+  resolveStrokeMode,
+  ruleLayerStyle,
+  styleFor,
+} from '../core/project';
 import {
   applyPostToImageData,
   computeClosedFlags,
+  computeLooseClosedFlags,
   isIdentityPost,
   planSymbols,
   sharedRenderer,
@@ -62,6 +78,7 @@ import {
 import type {
   BlendMode,
   EffectStyle,
+  FillOverride,
   LayerStyle,
   PathData,
   PlanDocument,
@@ -166,11 +183,27 @@ export async function exportLayeredPdfReport(
   pdf.setCreator('Plan Render');
   const ctx = pdf.context;
   const pdfPage = pdf.addPage([W, H]);
-  const helvetica = await pdf.embedFont(StandardFonts.Helvetica);
+  // `TextStyle.fontFamily` picks one of these; all three are standard-14, so
+  // they cost a dictionary each and no font program.
+  const fonts: FontSet = {
+    sans: await pdf.embedFont(StandardFonts.Helvetica),
+    serif: await pdf.embedFont(StandardFonts.TimesRoman),
+    mono: await pdf.embedFont(StandardFonts.Courier),
+  };
+  const fontDict = (): PDFDict =>
+    ctx.obj({ F1: fonts.sans.ref, F2: fonts.serif.ref, F3: fonts.mono.ref });
 
   const grade = createGrader(project.post);
   const itemsByLayer = bucketByLayer(doc);
   const closedFlags = computeClosedFlags(doc.items);
+  // The 2 pt-gap pass `fillOverride: 'closed'` wants. A second walk over 48k
+  // path buffers, so it is built only if some style actually asks for it.
+  let looseFlags: Uint8Array | null = null;
+  const flagsFor = (override: FillOverride): Uint8Array => {
+    if (override !== 'closed') return closedFlags;
+    looseFlags ??= computeLooseClosedFlags(doc.items);
+    return looseFlags;
+  };
 
   const gs = new ExtGStates(ctx);
   const pageXObjects = new Map<string, PDFRef>();
@@ -206,6 +239,7 @@ export async function exportLayeredPdfReport(
   const report: PdfExportReport['layers'] = [];
   const layerNames: string[] = [];
   let done = 0;
+  let formSeq = 0;
 
   for (const layerId of order) {
     throwIfAborted(options.signal);
@@ -215,61 +249,105 @@ export async function exportLayeredPdfReport(
     if (!layer) continue;
     const style = styleFor(project, layerId);
     const items = itemsByLayer.get(layerId) ?? [];
-    const symbols = planSymbols(items, style.symbols);
-    if (items.length === 0 && symbols.placements.length === 0) continue;
+    if (items.length === 0) continue;
 
     // A hidden layer still becomes an OCG — one that is simply OFF. That is
     // what "layered" means to a CAD user: the geometry is in the file and a
     // checkbox brings it back.
     const on = style.visible && style.opacity > 0;
-    const mode = classifyLayer(style, items);
-
-    const content: string[] = [];
-    const localXObjects = new Map<string, PDFRef>();
-    const localGs = new ExtGStates(ctx);
+    // One pass per colour sub-rule, in the renderer's own order, so the file
+    // matches the screen: the pond keeps its water texture, the streams their
+    // slate wash, the field hatch its own stroke colour.
+    const passes = layerPasses(style, items);
+    const modes: LayerMode[] = [];
+    const drawn: { name: string; opacity: number; blend: BlendMode }[] = [];
+    let vectorRuns = 0;
     let rasterPixels = 0;
 
-    /* raster part */
-    if (on && mode !== 'vector') {
-      const view = rasterViewport(items, symbols.maxRadius, renderer, project, layerId, page);
-      if (view) {
-        const scale = fitScale(dpi / 72, view.width, view.height, maxRasterPixels);
-        const result = await renderer.renderLayerToCanvas(
-          project,
-          layerId,
-          { dpi: scale * 72, viewport: view, signal: options.signal },
-          // In hybrid mode the strokes are written as vectors below, so the
-          // raster must not draw them as well.
-          { strokes: mode === 'hybrid' ? false : undefined },
-        );
-        rasterPixels = result.width * result.height;
-        const ref = addAlphaImage(pdf, result.canvas);
-        if (ref) {
-          localXObjects.set('Im0', ref);
-          content.push(
-            'q',
-            `${num(view.width)} 0 0 ${num(-view.height)} ${num(view.x)} ${num(view.y + view.height)} cm`,
-            '/Im0 Do',
-            'Q',
+    for (const pass of passes) {
+      throwIfAborted(options.signal);
+      const symbols = planSymbols(pass.items, pass.style.symbols);
+      const mode = classifyLayer(pass.style, pass.items);
+      modes.push(mode);
+      if (!on) continue;
+
+      const content: string[] = [];
+      const localXObjects = new Map<string, PDFRef>();
+      const localGs = new ExtGStates(ctx);
+
+      /* raster part */
+      if (mode !== 'vector') {
+        const solo = soloProject(project, layerId, { onlyPass: pass.ruleId });
+        const view = rasterViewport(pass.items, symbols.maxRadius, renderer, solo, layerId, page);
+        if (view) {
+          const scale = fitScale(dpi / 72, view.width, view.height, maxRasterPixels);
+          const result = await renderer.renderLayerToCanvas(
+            project,
+            layerId,
+            { dpi: scale * 72, viewport: view, signal: options.signal },
+            {
+              // In hybrid mode the strokes are written as vectors below, so the
+              // raster must not draw them as well.
+              strokes: mode === 'hybrid' ? false : undefined,
+              onlyPass: pass.ruleId,
+            },
           );
+          rasterPixels += result.width * result.height;
+          const ref = addAlphaImage(pdf, result.canvas);
+          if (ref) {
+            localXObjects.set('Im0', ref);
+            content.push(
+              'q',
+              `${num(view.width)} 0 0 ${num(-view.height)} ${num(view.x)} ${num(view.y + view.height)} cm`,
+              '/Im0 Do',
+              'Q',
+            );
+          }
         }
       }
-    }
 
-    /* vector part */
-    let vectorRuns = 0;
-    if (on && mode !== 'raster') {
-      const emitted = emitVectors(items, style, {
-        closedFlags,
-        skip: symbols.skip,
-        fills: mode === 'vector',
-        text: mode === 'vector',
-        gs: localGs,
-        font: helvetica,
-        grade,
-      });
-      vectorRuns = emitted.runs;
-      content.push(...emitted.lines);
+      /* vector part */
+      if (mode !== 'raster') {
+        const emitted = emitVectors(pass.items, pass.style, {
+          closedFlags: flagsFor(resolveFillOverride(pass.style)),
+          skip: symbols.skip,
+          fills: mode === 'vector',
+          text: mode === 'vector',
+          gs: localGs,
+          fonts,
+          grade,
+        });
+        vectorRuns += emitted.runs;
+        content.push(...emitted.lines);
+      }
+
+      if (content.length === 0) continue;
+      const name = `Fm${formSeq++}`;
+      pageXObjects.set(
+        name,
+        ctx.register(
+          ctx.flateStream(content.join('\n'), {
+            Type: 'XObject',
+            Subtype: 'Form',
+            FormType: 1,
+            BBox: ctx.obj([0, 0, W, H]),
+            // The transparency group is what makes the group's `/ca` behave
+            // like the renderer's pass buffer instead of fading each path on
+            // its own.
+            Group: ctx.obj({ Type: 'Group', S: 'Transparency', CS: 'DeviceRGB' }),
+            Resources: ctx.obj({
+              XObject: dictOf(ctx, localXObjects),
+              ExtGState: localGs.dict(),
+              Font: fontDict(),
+              ProcSet: ctx.obj(['PDF', 'Text', 'ImageC', 'ImageB']),
+            }),
+          }),
+        ),
+      );
+      // Each pass composites with *its own* opacity and blend — a rule can
+      // override both, and the renderer gives it its own buffer for exactly
+      // that reason.
+      drawn.push({ name, opacity: pass.style.opacity, blend: layerBlend(pass.style) });
     }
 
     const index = ocgs.length;
@@ -280,34 +358,27 @@ export async function exportLayeredPdfReport(
     layerNames.push(layer.name);
     properties.set(`oc${index}`, ocgRef);
 
-    if (content.length > 0) {
-      const formRef = ctx.register(
-        ctx.flateStream(content.join('\n'), {
-          Type: 'XObject',
-          Subtype: 'Form',
-          FormType: 1,
-          BBox: ctx.obj([0, 0, W, H]),
-          // The transparency group is what makes the group's `/ca` behave like
-          // the renderer's layer buffer instead of fading each path on its own.
-          Group: ctx.obj({ Type: 'Group', S: 'Transparency', CS: 'DeviceRGB' }),
-          Resources: ctx.obj({
-            XObject: dictOf(ctx, localXObjects),
-            ExtGState: localGs.dict(),
-            Font: ctx.obj({ F1: helvetica.ref }),
-            ProcSet: ctx.obj(['PDF', 'Text', 'ImageC', 'ImageB']),
-          }),
-        }),
-      );
-      pageXObjects.set(`Fm${index}`, formRef);
-      const stateName = gs.get({
-        ca: clamp01(style.opacity),
-        CA: clamp01(style.opacity),
-        BM: pdfBlend(layerBlend(style)),
-      });
-      body.push(`/OC /oc${index} BDC`, 'q', `/${stateName} gs`, `/Fm${index} Do`, 'Q', 'EMC');
+    if (drawn.length > 0) {
+      body.push(`/OC /oc${index} BDC`);
+      for (const form of drawn) {
+        const stateName = gs.get({
+          ca: clamp01(form.opacity),
+          CA: clamp01(form.opacity),
+          BM: pdfBlend(form.blend),
+        });
+        body.push('q', `/${stateName} gs`, `/${form.name} Do`, 'Q');
+      }
+      body.push('EMC');
     }
 
-    report.push({ id: layerId, name: layer.name, mode, on, vectorRuns, rasterPixels });
+    report.push({
+      id: layerId,
+      name: layer.name,
+      mode: combineModes(modes),
+      on,
+      vectorRuns,
+      rasterPixels,
+    });
   }
 
   body.push('Q');
@@ -320,7 +391,7 @@ export async function exportLayeredPdfReport(
       XObject: dictOf(ctx, pageXObjects),
       ExtGState: gs.dict(),
       Properties: dictOf(ctx, properties),
-      Font: ctx.obj({ F1: helvetica.ref }),
+      Font: fontDict(),
       ProcSet: ctx.obj(['PDF', 'Text', 'ImageC', 'ImageB']),
     }),
   );
@@ -361,6 +432,60 @@ export async function exportLayeredPdfReport(
 /* ------------------------------------------------------------------ */
 
 /**
+ * One paint pass of a layer: the base style, or one of its colour sub-rules.
+ *
+ * The renderer expands a styled layer exactly this way
+ * (`engine/renderer.ts#passesFor`), and the export has to follow it or every
+ * rule is silently dropped — the pond loses its water texture, the streams come
+ * out as raw CAD blue, the field hatch loses its own stroke colour. Each pass is
+ * classified, rastered and emitted on its own, so a layer whose *rule* asks for
+ * a texture keeps the rest of its linework live vector.
+ */
+export interface PdfLayerPass {
+  /** `null` for the base pass, otherwise the rule's id. */
+  ruleId: string | null;
+  style: LayerStyle;
+  items: PlanItem[];
+}
+
+/** Split a layer into its passes, base first, then one per rule in rule order. */
+export function layerPasses(style: LayerStyle, items: readonly PlanItem[]): PdfLayerPass[] {
+  const rules = layerRules(style);
+  if (rules.length === 0) {
+    return [{ ruleId: null, style, items: items.slice() }];
+  }
+  const byRule = new Map<string, PlanItem[]>();
+  for (const rule of rules) byRule.set(rule.id, []);
+  const base: PlanItem[] = [];
+  for (const item of items) {
+    const rule = firstMatchingRule(item, rules);
+    if (rule) byRule.get(rule.id)?.push(item);
+    else base.push(item);
+  }
+  const passes: PdfLayerPass[] = [];
+  // The base pass must not carry the rules it was split by, or a re-entrant
+  // reader would split it a second time.
+  if (base.length > 0) passes.push({ ruleId: null, style: { ...style, rules: [] }, items: base });
+  for (const rule of rules) {
+    const ruleItems = byRule.get(rule.id) ?? [];
+    if (ruleItems.length === 0) continue;
+    const ruleStyle = ruleLayerStyle(style, rule);
+    // A muted rule hides the items it claimed rather than handing them back.
+    if (!ruleStyle.visible || ruleStyle.opacity <= 0) continue;
+    passes.push({ ruleId: rule.id, style: ruleStyle, items: ruleItems });
+  }
+  return passes;
+}
+
+/** The one mode that describes a whole layer, for the report. */
+function combineModes(modes: readonly LayerMode[]): LayerMode {
+  if (modes.length === 0) return 'vector';
+  if (modes.every((m) => m === 'vector')) return 'vector';
+  if (modes.every((m) => m === 'raster')) return 'raster';
+  return 'hybrid';
+}
+
+/**
  * Per-layer effects are defined over the layer's *composited alpha* — feather
  * blurs the silhouette, the shadows are offset copies of it — and no PDF
  * operator reproduces that, so those layers go out as one image. Textures and
@@ -370,7 +495,7 @@ export async function exportLayeredPdfReport(
 export function classifyLayer(style: LayerStyle, items: readonly PlanItem[]): LayerMode {
   if (layerHasEffects(style.effects)) return 'raster';
   if (style.fill.mode === 'texture') return 'hybrid';
-  if (style.symbols.mode === 'trees') return 'hybrid';
+  if (style.symbols.mode !== 'none') return 'hybrid';
   for (const item of items) if (item.kind === 'image') return 'hybrid';
   return 'vector';
 }
@@ -393,14 +518,28 @@ function layerBlend(style: LayerStyle): BlendMode {
 /* Vector emission                                                     */
 /* ------------------------------------------------------------------ */
 
+/** The standard-14 faces `TextStyle.fontFamily` selects between. */
+export interface FontSet {
+  sans: PDFFont;
+  serif: PDFFont;
+  mono: PDFFont;
+}
+
+/** `TextStyle.fontFamily` → the resource name written next to the face. */
+const FONT_RES: Record<keyof FontSet, string> = { sans: 'F1', serif: 'F2', mono: 'F3' };
+
 interface EmitOptions {
+  /**
+   * Closure flags at the tolerance this style's {@link FillOverride} wants —
+   * the tight pass normally, the 2 pt-gap pass under `'closed'`.
+   */
   closedFlags: Uint8Array;
   skip: ReadonlySet<number>;
   /** Emit fills (false when a raster already carries them). */
   fills: boolean;
   text: boolean;
   gs: ExtGStates;
-  font: PDFFont;
+  fonts: FontSet;
   grade: (hex: string) => Rgb;
 }
 
@@ -420,6 +559,7 @@ export function emitVectors(
 ): { lines: string[]; runs: number } {
   const lines: string[] = [];
   const sourceStrokeColor = resolveStrokeMode(style.stroke) === 'source';
+  const fillOverride = resolveFillOverride(style);
   const styledFill = style.fill.mode === 'color';
   const strokeOn = style.stroke.enabled;
   // `useSourceWidth` with an explicit non-zero width still means "use my
@@ -461,7 +601,7 @@ export function emitVectors(
       let fillColor: string | null = null;
       let fillAlpha = 0;
       if (styledFill) {
-        if (wantsStyledFill(item, closed)) {
+        if (wantsStyledFill(item, closed, fillOverride)) {
           fillColor = style.fill.color;
           fillAlpha = style.fill.opacity;
         }
@@ -531,20 +671,42 @@ export function emitVectors(
   return { lines, runs };
 }
 
-/** `engine/layerPaint.ts#wantsStyledFill`. */
-function wantsStyledFill(item: PlanItem, closed: boolean): boolean {
+/**
+ * `engine/layerPaint.ts#wantsStyledFill` — including the {@link FillOverride}.
+ *
+ * `'all'` fills every stroked path (`ctx.fill()` auto-closes, so an open
+ * road-buffer polyline fills as the corridor it outlines, and `f` does the same
+ * in PDF); `'closed'` widens the closure tolerance, which the caller has
+ * already applied by handing over the loose flags.
+ */
+function wantsStyledFill(item: PlanItem, closed: boolean, override: FillOverride): boolean {
   if (item.kind === 'fill' || item.kind === 'fillstroke') return true;
-  if (item.kind === 'stroke') return closed;
-  return false;
+  if (item.kind !== 'stroke') return false;
+  if (override === 'all') return true;
+  return closed;
 }
 
+/** The engine's own squeeze clamp (`engine/layerPaint.ts`). */
+const MIN_SQUEEZE = 0.5;
+const MAX_SQUEEZE = 2;
+
 /**
- * Labels, as real PDF text in Helvetica.
+ * Labels, as real PDF text in a standard-14 face.
  *
  * Core deliberately keeps no font programs (CONTRACTS §3), so the string is
  * re-set in a standard face and horizontally squeezed to the advance width the
  * original glyph run occupied — the same trick the canvas renderer plays, so
  * the label lands where CAD put it whatever face is substituted.
+ *
+ * Paint comes from `style.text`, exactly as `engine/layerPaint.ts#paintText`
+ * resolves it: `visible`, `mode`, `color`, `opacity`, `fontFamily`, `sizeScale`
+ * and the `halo` all apply, and the run is written under its **full glyph
+ * transform** (`PlanTextInfo.matrix`) so a rotated CAD label stays rotated —
+ * unless `upright` asks for the rotation to be dropped, which is the one place
+ * the two may legitimately differ from the source.
+ *
+ * The page CTM is `1 0 0 -1 0 H`, i.e. y-down, while PDF glyph space is y-up:
+ * that is why the matrix's `c`/`d` column is negated on the way out.
  */
 function emitText(
   lines: string[],
@@ -552,36 +714,101 @@ function emitText(
   style: LayerStyle,
   opts: EmitOptions,
 ): number {
+  const text = style.text;
+  if (!text || !text.visible || text.opacity <= 0) return 0;
+
+  const sizeScale = text.sizeScale > 0 ? text.sizeScale : 1;
+  const family: keyof FontSet =
+    text.fontFamily === 'serif' ? 'serif' : text.fontFamily === 'mono' ? 'mono' : 'sans';
+  const font = opts.fonts[family];
+  const res = FONT_RES[family];
+  const halo = text.halo;
+  const haloOn = halo?.enabled === true && halo.width > 0 && halo.opacity > 0;
+
   let runs = 0;
-  const sourceColor = style.fill.mode === 'none';
   for (const item of items) {
     const info = item.text;
-    if (!info || !info.str) continue;
-    const color = sourceColor ? (item.fillColor ?? item.strokeColor) : style.fill.color;
+    if (!info || !info.str || !info.matrix) continue;
+    const color =
+      text.mode === 'source' ? (item.fillColor ?? item.strokeColor ?? text.color) : text.color;
     if (!color) continue;
-    const alpha = sourceColor ? item.fillAlpha : style.fill.opacity;
+    const alpha = (text.mode === 'source' ? item.fillAlpha : 1) * text.opacity;
     if (alpha <= 0) continue;
     const str = toWinAnsi(info.str);
     if (!str) continue;
-    const size = Math.max(info.fontSize, 0.01);
-    let kx = 1;
-    try {
-      const measured = opts.font.widthOfTextAtSize(str, size);
-      if (info.width > 0 && measured > 0 && Math.abs(measured - info.width) / info.width > 0.08) {
-        kx = info.width / measured;
+
+    const m = info.matrix;
+    // Horizontal squeeze in em units, so it is independent of the font size.
+    let squeeze = 1;
+    if (info.width > 0 && info.fontSize > 0) {
+      try {
+        const measuredEm = font.widthOfTextAtSize(str, 1);
+        const ratio = info.width / info.fontSize / measuredEm;
+        if (Number.isFinite(ratio) && ratio > 0) {
+          squeeze = Math.min(MAX_SQUEEZE, Math.max(MIN_SQUEEZE, ratio));
+        }
+      } catch {
+        /* an unmeasurable string still gets written, at its natural width */
       }
-    } catch {
-      /* an unmeasurable string still gets written, at its natural width */
     }
+
+    const kx = sizeScale * squeeze;
+    const ky = sizeScale;
+    let a = m[0] * kx;
+    let b = m[1] * kx;
+    let c = m[2] * ky;
+    let d = m[3] * ky;
+    if (text.upright) {
+      // Keep the run's size and handedness, drop its rotation/skew — the
+      // baseline origin is untouched, so the label stays put.
+      const flip = m[0] * m[3] - m[1] * m[2] < 0 ? -1 : 1;
+      a = Math.hypot(m[0], m[1]) * kx;
+      b = 0;
+      c = 0;
+      d = Math.hypot(m[2], m[3]) * ky * flip;
+    }
+    if (!Number.isFinite(a) || !Number.isFinite(d) || (a === 0 && b === 0)) continue;
+
+    // `Tf` keeps the authored size so a reader still reports it; the text
+    // matrix carries what is left of the transform.
+    const size = Math.max(info.fontSize, 0.01);
+    const tm = `${num(a / size)} ${num(b / size)} ${num(-c / size)} ${num(-d / size)} ${num(m[4])} ${num(m[5])}`;
+    const setup = [`/${res} ${num(size)} Tf`, `${tm} Tm`];
+    const show = `${winAnsiHex(str)} Tj`;
+
+    if (haloOn) {
+      // The halo is a stroke *behind* the glyphs. A stroked glyph outline is
+      // scaled by the text matrix, so a page-pt width has to be divided by that
+      // matrix's own scale — the same conversion the canvas path makes.
+      const unit = Math.sqrt(Math.abs(a * d - b * c)) || 1;
+      lines.push(
+        // The halo repeats the string, so mark it as decoration: a conforming
+        // consumer (Acrobat's reflow, a screen reader) reads the label once.
+        '/Artifact BMC',
+        'q',
+        `/${opts.gs.get({ CA: clamp01(halo.opacity * text.opacity) })} gs`,
+        `${rgOps(opts.grade(halo.color))} RG`,
+        `${num(Math.max(halo.width / unit, 1e-4))} w`,
+        '1 J',
+        '1 j',
+        'BT',
+        '1 Tr', // stroke only
+        ...setup,
+        show,
+        'ET',
+        'Q',
+        'EMC',
+      );
+      runs++;
+    }
+
     lines.push(
       'q',
-      `/${opts.gs.get({ ca: alpha })} gs`,
+      `/${opts.gs.get({ ca: clamp01(alpha) })} gs`,
       `${rgOps(opts.grade(color))} rg`,
       'BT',
-      `/F1 ${num(size)} Tf`,
-      // The page CTM is y-flipped; this text matrix flips the glyphs upright.
-      `${num(kx)} 0 0 -1 ${num(info.x)} ${num(info.y)} Tm`,
-      `(${escapeString(str)}) Tj`,
+      ...setup,
+      show,
       'ET',
       'Q',
     );
@@ -656,27 +883,96 @@ function joinCode(join: CanvasLineJoin): number {
   return join === 'round' ? 1 : join === 'bevel' ? 2 : 0;
 }
 
-function escapeString(s: string): string {
-  return s.replace(/[\\()]/g, (m) => `\\${m}`).replace(/[\r\n\t]/g, ' ');
+/**
+ * WinAnsi's 0x80–0x9F block, which Unicode puts far away from its byte value.
+ * Everything else WinAnsi encodes sits at its own code point.
+ */
+const WIN_ANSI_HIGH: Record<string, number> = {
+  '€': 0x80, '‚': 0x82, 'ƒ': 0x83, '„': 0x84, '…': 0x85,
+  '†': 0x86, '‡': 0x87, 'ˆ': 0x88, '‰': 0x89, 'Š': 0x8a,
+  '‹': 0x8b, 'Œ': 0x8c, 'Ž': 0x8e, '‘': 0x91, '’': 0x92,
+  '“': 0x93, '”': 0x94, '•': 0x95, '–': 0x96, '—': 0x97,
+  '˜': 0x98, '™': 0x99, 'š': 0x9a, '›': 0x9b, 'œ': 0x9c,
+  'ž': 0x9e, 'Ÿ': 0x9f,
+};
+
+/** The WinAnsi byte for a character, or `undefined` if it has none. */
+function winAnsiByte(ch: string): number | undefined {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code >= 32 && code <= 126) return code;
+  // 0xAD is the soft hyphen: encodable, but it prints as nothing useful.
+  if (code >= 0xa0 && code <= 0xff && code !== 0xad) return code;
+  return WIN_ANSI_HIGH[ch];
+}
+
+/** Strip the combining marks a NFD decomposition exposes. */
+function foldAccents(ch: string): string {
+  return ch
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D');
+}
+
+function isPlainAscii(s: string): boolean {
+  if (s.length === 0) return false;
+  for (const ch of s) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 32 || code > 126) return false;
+  }
+  return true;
 }
 
 /**
- * The standard-14 faces only carry WinAnsi, and Slovenian CAD labels are full
- * of č/š/ž. Fold the accents away rather than dropping the label or letting the
- * font embedder throw halfway through an export.
+ * Fold a label into WinAnsi — the only encoding the standard-14 faces carry.
+ *
+ * Two rules, in order:
+ *
+ *  1. **A letter that folds to ASCII, folds.** Slovenian č/š/ž become c/s/z, the
+ *     way they always have: a label half-transliterated (`plošcad`) reads as a
+ *     bug, where `ploscad` reads as a transliteration.
+ *  2. **Anything else WinAnsi can hold, survives.** That is the half this used
+ *     to throw away, and it is the half where dropping a character changes the
+ *     *meaning* rather than the spelling: `±0.5 m` became `0.5 m`, `120 m²`
+ *     became `120 m`, `Ø 300` became `300`, `45°` became `45`. On a survey or
+ *     landscape sheet those are the annotations that matter most.
+ *
+ * What WinAnsi cannot hold at all (the prime `′`, CJK, …) is dropped rather than
+ * letting the font embedder throw halfway through an export.
+ *
+ * The result is still a Unicode string — `pdf-lib` measures it, and
+ * {@link winAnsiHex} turns it into the bytes the content stream carries.
  */
 export function toWinAnsi(s: string): string {
-  const folded = s
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D');
   let out = '';
-  for (const ch of folded) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (code >= 32 && code <= 126) out += ch;
+  for (const ch of s) {
+    const folded = foldAccents(ch);
+    if (isPlainAscii(folded)) {
+      out += folded;
+      continue;
+    }
+    if (winAnsiByte(ch) !== undefined) {
+      out += ch;
+      continue;
+    }
+    for (const f of folded) if (winAnsiByte(f) !== undefined) out += f;
   }
   return out.trim();
+}
+
+/**
+ * A {@link toWinAnsi} string as a PDF hex string operand (`<48656c6c6f>`).
+ *
+ * Hex rather than a literal `(…)`: the WinAnsi bytes above 0x7F have no
+ * portable literal spelling, and a hex string needs no escaping at all.
+ */
+export function winAnsiHex(s: string): string {
+  let out = '';
+  for (const ch of s) {
+    const byte = winAnsiByte(ch);
+    if (byte !== undefined) out += byte.toString(16).padStart(2, '0');
+  }
+  return `<${out}>`;
 }
 
 /* ------------------------------------------------------------------ */

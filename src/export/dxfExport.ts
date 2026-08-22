@@ -27,6 +27,11 @@
  * resolved colour inside a layer becomes its own `<layer>__<rrggbb>` sub-layer,
  * and the entities on it inherit colour BYLAYER.
  *
+ * That is also why every colour resolved below goes through
+ * {@link LayerStyleResolver}: the same split exists in the styling model as
+ * `LayerStyle.rules`, and an item a rule claimed is painted by *that* style, not
+ * by the layer's.
+ *
  * ### Units
  *
  * Page points are paper: `1 pt = 25.4/72 mm`. `scaleDenominator` turns paper
@@ -39,9 +44,19 @@
  * uses to regenerate `samples/tloris.dxf`.
  */
 
-import { resolveStrokeMode, paintOrder, styleFor } from '../core/project';
+import { detectCircle } from '../core/path';
+import {
+  firstMatchingRule,
+  layerRules,
+  resolveStrokeMode,
+  paintOrder,
+  ruleLayerStyle,
+  styleFor,
+} from '../core/project';
 import { PathCmd } from '../types';
 import type {
+  CircleInfo,
+  LayerRule,
   LayerStyle,
   PathData,
   PlanDocument,
@@ -175,12 +190,19 @@ const DEFAULT_TOLERANCE = 0.1;
 const DEFAULT_IMAGE_DPI = 150;
 
 /**
- * Cap on a single layer raster. The sample page at 150 dpi is 7021 × 4967 =
- * 35 Mpx, and the alpha-recovery pass below holds two RGBA buffers of it at
- * once; 40 Mpx keeps that around 320 MB, which browsers tolerate. Past the cap
- * the dpi is lowered rather than the export failing.
+ * Cap on a single layer raster.
+ *
+ * The alpha-recovery pass below is the memory peak, and it is not two buffers
+ * but three that are live at once: the white pass's `ImageData` copy, the black
+ * canvas and *its* copy (the white canvas itself is released the moment its
+ * pixels are read). At 4 bytes a pixel that is 12 bytes per output pixel, so
+ * 24 Mpx ≈ 288 MB — the budget the old 40 Mpx figure was aiming at, but
+ * measured against the right number of buffers. It is also the layered-PDF
+ * exporter's own cap (`DEFAULT_MAX_RASTER_PIXELS`), which keeps the two
+ * exports' rasters the same size. Past the cap the dpi is lowered rather than
+ * the export failing.
  */
-const MAX_IMAGE_PX = 40_000_000;
+const MAX_IMAGE_PX = 24_000_000;
 
 /** Canonical linetype dash patterns, in *paper* mm. */
 const STANDARD_PATTERNS: Record<string, number[]> = {
@@ -460,6 +482,18 @@ export function resolveStrokeColor(
   return parseHexColor(style.stroke.color);
 }
 
+/**
+ * A text run's DXF rotation, in degrees.
+ *
+ * `PlanTextInfo.angle` is the baseline direction in page space, which is
+ * y-down; DXF is y-up, so the angle changes sign on the way out.
+ */
+function textRotationDeg(angle: number): number {
+  if (!Number.isFinite(angle)) return 0;
+  const deg = ((((-angle * 180) / Math.PI) % 360) + 360) % 360;
+  return Math.abs(deg) < 1e-6 || Math.abs(deg - 360) < 1e-6 ? 0 : Math.round(deg * 1e6) / 1e6;
+}
+
 /** Stroke width in page pt, honouring `useSourceWidth`. */
 function resolveWidthPt(item: PlanItem, style: LayerStyle): number {
   if (!style.stroke.enabled) return item.lineWidth; // recovered hidden linework
@@ -467,23 +501,92 @@ function resolveWidthPt(item: PlanItem, style: LayerStyle): number {
 }
 
 /**
- * Whether the engine would swap this item for a tree sprite.
+ * The circle the engine would swap for a tree sprite, or `null`.
  *
- * Mirrors the rule in `CONTRACTS.md` §4 (`isCircleLike`, radius window, colour
- * filter). Symbol-replaced items are not drawn as themselves, so their vector
- * form here would double up on the raster — instead they become a `CIRCLE` on a
- * `__trees` sub-layer, which is the datum a CAD user actually wants back.
+ * Mirrors `engine/symbols.ts#planTrees`, **including its rescan**: core flags
+ * `isCircleLike` at a fixed circularity of 0.9, but a lot of CAD vegetation is
+ * a hand-drawn wobbly crown rather than a true circle, so a style asking for
+ * less re-runs `detectCircle` at its own threshold. The shipped `moody` preset
+ * sets `vegetacija.symbols.minCircularity: 0.58`, which is the difference
+ * between 292 and 1,090 trees — and the tree positions are the datum this
+ * export exists to carry.
+ *
+ * Symbol-replaced items are not drawn as themselves (their vector form would
+ * double up on the raster); they become a `CIRCLE` on a `__trees` sub-layer.
  */
-export function isSymbolReplaced(item: PlanItem, style: LayerStyle): boolean {
+export function symbolCircle(item: PlanItem, style: LayerStyle): CircleInfo | null {
   const sym = style.symbols;
-  if (sym.mode !== 'trees' || !item.isCircleLike || !item.circle) return false;
-  const r = item.circle.r;
-  if (r < sym.minRadius || r > sym.maxRadius) return false;
-  if (!sym.colorFilter) return true;
+  if (sym.mode !== 'trees') return null;
+  let circle = item.isCircleLike ? item.circle : null;
+  if (!circle && sym.minCircularity < 0.9 && item.kind !== 'text' && item.kind !== 'image') {
+    circle = detectCircle(item.path, {
+      minCircularity: sym.minCircularity,
+      minAspect: Math.max(0.3, sym.minCircularity * 0.55),
+      minRadius: sym.minRadius,
+      maxRadius: sym.maxRadius,
+    });
+  }
+  if (!circle) return null;
+  if (circle.r < sym.minRadius || circle.r > sym.maxRadius) return null;
+  if (!sym.colorFilter) return circle;
   const wanted = sym.colorFilter.map((c) => c.toLowerCase());
   const fill = item.fillColor?.toLowerCase();
   const stroke = item.strokeColor?.toLowerCase();
-  return wanted.some((c) => c === fill || c === stroke);
+  return wanted.some((c) => c === fill || c === stroke) ? circle : null;
+}
+
+/** {@link symbolCircle} as a predicate. */
+export function isSymbolReplaced(item: PlanItem, style: LayerStyle): boolean {
+  return symbolCircle(item, style) !== null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Colour sub-rules                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Per-item style resolution for a layer that carries colour sub-rules.
+ *
+ * `CONTRACTS.md` §8 is blunt that one OCG mixes several colour classes, and the
+ * styling model answers that with `LayerStyle.rules`: the renderer paints a
+ * layer as a base pass plus one pass per rule. Resolving only the layer style
+ * here would export the *unstyled* look of everything a rule claimed — the
+ * 43,642 pink hatch strokes that `sh-hatch` re-enables would vanish from a
+ * `moody` DXF, because the layer's own `stroke.enabled` is `false`.
+ *
+ * The circle rescan is memoised per item: the census pass and the entity pass
+ * both ask, and `detectCircle` is not free on a 44k-item layer.
+ */
+class LayerStyleResolver {
+  readonly base: LayerStyle;
+  /** Base style plus every rule's style — what "does this layer need X" asks. */
+  readonly passStyles: LayerStyle[];
+  private readonly rules: readonly LayerRule[];
+  private readonly byRule = new Map<string, LayerStyle>();
+  private readonly circles = new Map<number, CircleInfo | null>();
+
+  constructor(style: LayerStyle) {
+    this.base = style;
+    this.rules = layerRules(style);
+    for (const rule of this.rules) this.byRule.set(rule.id, ruleLayerStyle(style, rule));
+    this.passStyles = [style, ...this.byRule.values()];
+  }
+
+  /** The style that paints `item`: the first matching rule's, else the layer's. */
+  styleFor(item: PlanItem): LayerStyle {
+    if (this.rules.length === 0) return this.base;
+    const match = firstMatchingRule(item, this.rules);
+    if (!match) return this.base;
+    return this.byRule.get(match.id) ?? this.base;
+  }
+
+  symbolCircle(item: PlanItem): CircleInfo | null {
+    const cached = this.circles.get(item.index);
+    if (cached !== undefined) return cached;
+    const circle = symbolCircle(item, this.styleFor(item));
+    this.circles.set(item.index, circle);
+    return circle;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -523,7 +626,10 @@ interface ColorBucket {
 interface LayerPlan {
   layerId: string;
   name: string;
+  /** The layer's own style — what the LAYER table entry describes. */
   style: LayerStyle;
+  /** Per-item style resolution, so `style.rules` reach the entities. */
+  resolver: LayerStyleResolver;
   buckets: Map<number, ColorBucket>;
   /** Dominant colour — what the base layer entry carries. */
   dominant: number;
@@ -606,14 +712,15 @@ export async function exportDxf(
     const layer = doc.layerById.get(layerId);
     if (!layer) continue;
     const style = styleFor(project, layerId);
+    const resolver = new LayerStyleResolver(style);
     const items = itemsByLayer.get(layerId) ?? [];
     const buckets = new Map<number, ColorBucket>();
     const hiddenBuckets = new Map<number, ColorBucket>();
-    const strokesHidden = !style.stroke.enabled;
     const treeBuckets = new Map<number, ColorBucket>();
 
     for (const item of items) {
-      if (isSymbolReplaced(item, style)) {
+      const itemStyle = resolver.styleFor(item);
+      if (resolver.symbolCircle(item)) {
         // The sprite has no CAD colour; the circle it replaced does.
         bump(treeBuckets, parseHexColor(item.strokeColor ?? item.fillColor) ?? 0x000000, 0);
         continue;
@@ -621,20 +728,28 @@ export async function exportDxf(
       if (item.kind === 'image') continue;
       if (item.kind === 'text') {
         if (textMode === 'none') continue;
-        const rgb = resolveFillColor(item, style) ?? parseHexColor(item.fillColor) ?? 0x000000;
+        const rgb = resolveFillColor(item, itemStyle) ?? parseHexColor(item.fillColor) ?? 0x000000;
         bump(buckets, rgb, 0);
         continue;
       }
-      const fill = resolveFillColor(item, style);
+      const fill = resolveFillColor(item, itemStyle);
       if (fill !== null) bump(buckets, fill, 0);
-      const stroke = resolveStrokeColor(item, style, keepHidden);
+      const stroke = resolveStrokeColor(item, itemStyle, keepHidden);
       if (stroke !== null) {
-        bump(strokesHidden ? hiddenBuckets : buckets, stroke, resolveWidthPt(item, style));
+        bump(
+          itemStyle.stroke.enabled ? buckets : hiddenBuckets,
+          stroke,
+          resolveWidthPt(item, itemStyle),
+        );
       }
     }
 
+    // A rule can be the only thing asking for a texture or for sprites — the
+    // pond on `skica`, the forest stand on `skica hatchi` — so the raster
+    // question is asked of every pass, not just the layer's own style.
     const needsRaster =
-      wantImages && (style.fill.mode === 'texture' || style.symbols.mode === 'trees');
+      wantImages &&
+      resolver.passStyles.some((s) => s.fill.mode === 'texture' || s.symbols.mode !== 'none');
     if (
       buckets.size === 0 &&
       hiddenBuckets.size === 0 &&
@@ -652,6 +767,7 @@ export async function exportDxf(
       layerId,
       name,
       style,
+      resolver,
       buckets,
       dominant,
       rasterLayer: null,
@@ -756,24 +872,25 @@ export async function exportDxf(
   let done = 0;
   for (const plan of plans) {
     throwIfAborted(opts.signal);
-    const { style } = plan;
     const items = itemsByLayer.get(plan.layerId) ?? [];
-    // A textured layer's look lives in its raster; emitting SOLID hatches under
-    // it would both hide the image and lie about the colour, so those layers
-    // contribute outlines only.
-    const fillAsHatch = style.fill.mode !== 'texture';
 
     for (const item of items) {
       if (item.kind === 'image') continue;
+      const style = plan.resolver.styleFor(item);
+      // A textured fill's look lives in its raster; emitting SOLID hatches
+      // under it would both hide the image and lie about the colour, so those
+      // items contribute outlines only.
+      const fillAsHatch = style.fill.mode !== 'texture';
 
-      if (isSymbolReplaced(item, style)) {
-        if (plan.treeLayer && item.circle) {
+      const tree = plan.resolver.symbolCircle(item);
+      if (tree) {
+        if (plan.treeLayer) {
           emit({
             type: 'CIRCLE',
             layer: plan.treeLayer,
-            cx: X(item.circle.cx),
-            cy: Y(item.circle.cy),
-            r: item.circle.r * unitsPerPt,
+            cx: X(tree.cx),
+            cy: Y(tree.cy),
+            r: tree.r * unitsPerPt,
           });
         }
         continue;
@@ -789,11 +906,15 @@ export async function exportDxf(
           y: Y(item.text.y),
           height: Math.max(1e-6, item.text.fontSize * unitsPerPt),
           text: item.text.str,
+          // CAD writes contour elevations and path names *along* the feature
+          // they annotate: 54 of this sample's 144 runs are rotated. The page
+          // is y-down and DXF is y-up, so the baseline angle changes sign.
+          rotation: textRotationDeg(item.text.angle),
         };
         emit(
           textMode === 'mtext'
             ? { type: 'MTEXT', ...common, width: item.text.width * unitsPerPt }
-            : { type: 'TEXT', ...common },
+            : { type: 'TEXT', ...common, mirrored: item.text.mirrored },
         );
         continue;
       }
@@ -1073,8 +1194,12 @@ export const renderLayerImageWithEngine: LayerImageRenderer = async ({
 
     const white = engine.createCanvas(width, height);
     renderer.renderTileInto(white, flatProject(project, '#ffffff'), sub, geom, signal);
-    const wctx = context2d(white);
-    const wdata = wctx.getImageData(0, 0, width, height);
+    const wdata = context2d(white).getImageData(0, 0, width, height);
+    // Only the white pass's *pixels* are needed from here on. Releasing its
+    // backing store before the black canvas is allocated keeps the peak at
+    // three full-size RGBA buffers instead of four.
+    white.width = 0;
+    white.height = 0;
 
     const black = engine.createCanvas(width, height);
     renderer.renderTileInto(black, flatProject(project, '#000000'), sub, geom, signal);

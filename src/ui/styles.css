@@ -24,6 +24,11 @@
   position: relative;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
+  /* The implicit `auto` column would take its minimum from the widest child —
+     the top bar — and hand that width to `.pr-main` as well, pushing the style
+     inspector off a 1440-wide screen. `minmax(0, 1fr)` pins the column to the
+     app's own width instead. */
+  grid-template-columns: minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   background: var(--pr-bg);
@@ -51,9 +56,16 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 14px;
-  height: 46px;
-  padding: 0 12px;
+  /* Wraps rather than overflowing: the bar's groups add up to ~1.9k px with a
+     document loaded, and a `nowrap` row that wide used to drag the whole app
+     grid with it. Wrapping keeps every control reachable at 1280 and never
+     costs the canvas a pixel of width. */
+  flex-wrap: wrap;
+  align-content: center;
+  gap: 8px 14px;
+  min-width: 0;
+  min-height: 46px;
+  padding: 6px 12px;
   background: linear-gradient(180deg, #202329, #1a1c20);
   border-bottom: 1px solid var(--pr-line);
 }
@@ -83,6 +95,9 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  /* A group is an indivisible unit: it moves to the next line whole rather
+     than squeezing its selects down to nothing. */
+  flex: 0 0 auto;
   min-width: 0;
 }
 
@@ -238,6 +253,7 @@
   display: grid;
   grid-template-columns: 244px minmax(0, 1fr) 316px;
   min-height: 0;
+  min-width: 0;
 }
 
 .pr-panel {
@@ -784,4 +800,11 @@
 @media (max-width: 1100px) {
   .pr-main { grid-template-columns: 200px minmax(0, 1fr) 272px; }
   .pr-row { grid-template-columns: 74px minmax(0, 1fr); }
+}
+
+@media (max-width: 900px) {
+  /* Below this the two side panels plus a usable canvas no longer fit side by
+     side; the brand block is the one thing on the bar that carries no control. */
+  .pr-main { grid-template-columns: 172px minmax(0, 1fr) 244px; }
+  .pr-brand { display: none; }
 }

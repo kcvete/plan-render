@@ -272,7 +272,10 @@ export interface DxfText extends DxfEntityBase {
   y: number;
   height: number;
   text: string;
+  /** Baseline rotation in degrees, CCW — DXF group `50`. */
   rotation?: number;
+  /** The run's glyph transform mirrors it; DXF calls that "backward" text. */
+  mirrored?: boolean;
 }
 
 export interface DxfMText extends DxfEntityBase {
@@ -510,6 +513,15 @@ export class DxfWriter {
     this.g(1, 'AC1032');
     this.g(9, '$HANDSEED');
     this.g(5, (this.nextHandle + 0x100).toString(16).toUpperCase());
+    // A reader decides how to decode `2` (symbol-table name) and `1` (text)
+    // groups from `$DWGCODEPAGE` *together with* `$ACADVER`: the "R2007+ is
+    // UTF-8" branch only opens once the variable is present at all. Without it
+    // the default (cp1252) is used and every 2-byte UTF-8 sequence — every
+    // č/š/ž in this Slovenian sample, layer `območje` included — is decoded as
+    // two Latin-1 characters. The value is conventional for R2007+, where the
+    // file is UTF-8 whatever it says; its *presence* is the load-bearing part.
+    this.g(9, '$DWGCODEPAGE');
+    this.g(3, 'ANSI_1252');
     this.g(9, '$INSUNITS');
     this.g(70, this.opts.insUnits);
     this.g(9, '$MEASUREMENT');
@@ -892,6 +904,9 @@ export class DxfWriter {
         this.r(40, entity.height);
         this.g(1, escapeText(entity.text));
         if (entity.rotation) this.r(50, entity.rotation);
+        // 2 = backward. A mirrored run is one whose transform has a negative
+        // determinant; without the flag it re-imports reading the wrong way.
+        if (entity.mirrored) this.g(71, 2);
         this.g(7, 'Standard');
         break;
 
