@@ -62,6 +62,18 @@ export const moody: Preset = {
     '*': {
       stroke: { enabled: false },
       fill: { mode: 'none' },
+      // Labels are the one bit of CAD linework worth keeping legible: dark grey
+      // rather than black, with a thin white halo so they survive the sage
+      // ground texture and the tree canopies underneath.
+      text: {
+        visible: true,
+        mode: 'color',
+        color: '#3b3d38',
+        opacity: 0.92,
+        fontFamily: 'sans',
+        sizeScale: 1,
+        halo: { enabled: true, color: '#ffffff', width: 0.55, opacity: 0.8 },
+      },
     },
 
     // Site boundary: the sage ground plane, floating on white with a soft shadow.
@@ -262,16 +274,20 @@ export const moody: Preset = {
 
     // Base sketch: the tan field/vineyard hatching plus the black linework.
     // Only the light sandy lines survive.
+    // `skica` also carries all 144 text runs. Layer opacity multiplies the
+    // labels too, so the old `opacity: 0.4` is folded into the stroke/fill
+    // alphas instead (0.4×0.5 and 0.4×0.7) — same linework weight, but the
+    // labels stay at full strength, and the layer keeps the unbuffered fast path.
     'skica': {
-      opacity: 0.4,
+      opacity: 1,
       stroke: {
         enabled: true,
         color: '#cbbe98',
         width: 0.45,
-        opacity: 0.5,
+        opacity: 0.2,
         useSourceWidth: false,
       },
-      fill: { mode: 'color', color: '#d6c79a', opacity: 0.7 },
+      fill: { mode: 'color', color: '#d6c79a', opacity: 0.28 },
       rules: [
         {
           id: 'sk-water',
@@ -517,7 +533,6 @@ export const moody: Preset = {
     },
   },
   // Back to front.
-  // Back to front.
   //
   // `skica hatchi` used to sit second, straight on top of the ground — fine
   // while it was only area fills, wrong once it carries the forest canopies:
@@ -528,7 +543,6 @@ export const moody: Preset = {
   // canopy where canopy belongs: on top.
   order: [
     'območje',
-    'skica',
     'suhozidi_kartirani',
     'plastnice1m',
     'Ceste_obm_Buffer',
@@ -537,6 +551,11 @@ export const moody: Preset = {
     'suhozidi',
     'KN_SLO_STAVBE__ExportFeature',
     'objekti',
+    // `skica` carries the 144 labels, so it has to paint *after* the buildings
+    // it names — otherwise "center za obiskovalce" disappears under the opaque
+    // white roof of the visitor centre. Its own linework is faint enough
+    // (20% / 28% alpha) that crossing a building costs nothing.
+    'skica',
     'vegetacija',
   ],
 };

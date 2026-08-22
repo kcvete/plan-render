@@ -106,8 +106,15 @@ downstream:
 * `isCircleLike` / `circle: {cx, cy, r, rx, ry, circularity}` — the hook for tree
   symbol replacement. Detected on both filled and stroked closed outlines,
   because CAD splits a tree into an outline on one layer and a hatch on another.
-* `text` — string + approximate bbox only. **We never re-render PDF glyphs**;
-  if a style wants labels drawn, the engine draws them itself from `text.str`.
+* `text` — string, bbox, and the run's **full glyph transform** (`text.matrix`).
+  **We never re-render PDF glyphs**; the engine redraws labels from `text.str`
+  with a system face. `matrix` maps *canvas text space* — em = 1 unit, `+x` along
+  the baseline, **`+y` down** — onto page pt, and already carries `Tfs·Th`, the
+  text rise, `Tm`, the page CTM and the y-flip that turns PDF's y-up glyph space
+  into Canvas'. Draw under it (`ctx.transform(...)`, `font: "<em>px …"`,
+  `fillText(str, 0, 0)`) and rotated/mirrored labels land exactly where pdf.js
+  paints them; ignore it and every rotated run comes out flipped.
+  `angle` / `mirrored` are conveniences derived from it.
 * `image` — bbox + pdf.js `objId`. The sample has 6; nothing fetches the bitmaps
   yet. Treat as low priority.
 
@@ -133,11 +140,14 @@ Build a `Map<layerId, PlanItem[]>` once, at renderer construction — do not fil
 
 ## 4. Styling model
 
-`LayerStyle` (see `src/types.ts`) has four blocks plus `visible` / `opacity`:
+`LayerStyle` (see `src/types.ts`) has five blocks plus `visible` / `opacity`:
 
 ```ts
 fill:    { mode:'none'|'color'|'texture', color, textureId, scale, rotation, opacity, blend, tint }
 stroke:  { enabled, color, width, dash:number[], opacity, blend, useSourceWidth }
+text:    { visible, mode:'source'|'color', color, opacity,
+           fontFamily:'sans'|'serif'|'mono', sizeScale,
+           halo:{ enabled, color, width, opacity } }
 effects: { feather, innerShadow:ShadowStyle, dropShadow:ShadowStyle, grain, grainScale }
 symbols: { mode:'none'|'trees', spriteSet, scale, scaleJitter, rotationJitter,
            positionJitter, shadow, seed, minRadius, maxRadius, colorFilter }
@@ -153,6 +163,11 @@ Semantics the engine must honour:
   `stroke.enabled === false` hides strokes entirely (the "hide" requirement).
 * `effects.feather` blurs the **layer's alpha**, not its colour — a soft edge on
   the composited layer, in page pt.
+* `text.mode === 'source'` keeps the PDF's own text colour, `'color'` overrides.
+  Labels paint as a `source-over` overlay on top of the layer's own geometry
+  (never through `fill.blend`), so a multiplying ground texture cannot eat them —
+  but they are still inside the layer's buffer, so a *later* layer can cover
+  them. `halo` is a stroke behind the glyphs, in page pt.
 * `symbols.mode === 'trees'` replaces every item where `isCircleLike` and
   `minRadius <= circle.r <= maxRadius` and (`colorFilter === null` or the item's
   `fillColor`/`strokeColor` is in `colorFilter`) with a sprite. The replaced item
@@ -416,6 +431,7 @@ npm run dump-layers    # per-layer counts + colours for samples/tloris.pdf
 npm run dump-layers -- other.pdf --json
 npm run screenshot     # boots vite + chromium -> out/demo.png
 npm run screenshot -- --preset moody --dpi 150 --out out/moody.png
+npm run test:text      # label transforms + crops vs a pdf.js render -> out/crop-text*.png
 ```
 
 ### pdf.js wiring notes
