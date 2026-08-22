@@ -299,7 +299,12 @@ export interface EffectStyle {
 export type SpriteSetId = 'broadleaf' | 'conifer' | 'olive' | 'shrub' | 'mixed';
 
 export interface SymbolStyle {
-  mode: 'none' | 'trees';
+  /**
+   * `'trees'` replaces circle-like outlines with sprites (one sprite per CAD
+   * circle); `'forest'` scatters sprites *inside* closed non-circular fill
+   * polygons, which is how a merged tree belt becomes a canopy cluster.
+   */
+  mode: 'none' | 'trees' | 'forest';
   spriteSet: SpriteSetId;
   /** Multiplier applied to the detected circle radius. */
   scale: number;
@@ -312,11 +317,36 @@ export interface SymbolStyle {
   shadow: ShadowStyle;
   /** Deterministic RNG seed so re-renders are stable. */
   seed: number;
-  /** Only replace circles whose radius is within these page-pt bounds. */
+  /**
+   * `'trees'`: only replace circles whose radius is within these page-pt bounds.
+   * `'forest'`: the canopy radius range the scatter draws from.
+   */
   minRadius: number;
   maxRadius: number;
   /** When set, only circles whose source fill matches one of these `#rrggbb`. */
   colorFilter: string[] | null;
+  /**
+   * Additive (engine): how round a closed outline has to be for `'trees'` mode
+   * to claim it, 0..1.
+   *
+   * `src/core` pre-flags outlines at 0.9 (`PlanItem.isCircleLike`). Real CAD
+   * vegetation is often a hand-drawn wobbly crown rather than a true circle —
+   * the sample has 292 exact circles and another 798 blobs at circularity
+   * 0.6–0.8 — so anything below 0.9 re-runs `detectCircle` at this threshold.
+   */
+  minCircularity: number;
+  /**
+   * `'forest'`: canopy spacing, as `meanRadius × 2 ÷ density`. 1 puts crowns
+   * just touching, >1 overlaps them into a closed canopy.
+   */
+  density: number;
+  /** `'forest'`: ignore polygons whose area is below this, page pt². */
+  minArea: number;
+  /**
+   * `'forest'`: opacity of the shadow-coloured wash painted inside the polygon
+   * before the canopies — the forest floor showing through the gaps.
+   */
+  floorOpacity: number;
 }
 
 export interface LayerStyle {

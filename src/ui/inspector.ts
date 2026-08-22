@@ -350,7 +350,8 @@ export function createInspector(store: Store): Inspector {
     const symMode = select(
       [
         ['none', 'Off'],
-        ['trees', 'Replace circles with trees'],
+        ['trees', 'Trees — replace circles'],
+        ['forest', 'Forest — scatter inside polygons'],
       ] as const,
       style.symbols.mode,
       (v) => patch({ symbols: { mode: v } }),
@@ -404,27 +405,73 @@ export function createInspector(store: Store): Inspector {
       suffix: 'pt',
       onChange: (v, c) => patch({ symbols: { maxRadius: v } }, c),
     });
+    const roundness = slider({
+      min: 0.3,
+      max: 1,
+      step: 0.01,
+      value: style.symbols.minCircularity,
+      onChange: (v, c) => patch({ symbols: { minCircularity: v } }, c),
+    });
+    const density = slider({
+      min: 0.3,
+      max: 3,
+      step: 0.01,
+      value: style.symbols.density,
+      suffix: '×',
+      onChange: (v, c) => patch({ symbols: { density: v } }, c),
+    });
+    const minArea = slider({
+      min: 0,
+      max: 20000,
+      step: 50,
+      value: style.symbols.minArea,
+      suffix: 'pt²',
+      onChange: (v, c) => patch({ symbols: { minArea: v } }, c),
+    });
+    const floorOpacity = slider({
+      min: 0,
+      max: 1,
+      step: 0.01,
+      value: style.symbols.floorOpacity,
+      onChange: (v, c) => patch({ symbols: { floorOpacity: v } }, c),
+    });
     const colorFilter = colorListInput(
       style.symbols.colorFilter,
       (v) => patch({ symbols: { colorFilter: v } }),
       TREE_COLOR_SUGGESTIONS,
     );
+    const sun = sunControls(style.symbols.shadow, (p, c) => patch({ symbols: { shadow: p } }, c));
     const symShadow = shadowGroup('Sprite shadow', style.symbols.shadow, (p, c) =>
       patch({ symbols: { shadow: p } }, c),
     );
+
+    // Rows that only mean something in one mode, so they can be hidden in the
+    // other rather than sitting there doing nothing.
+    const treeOnly = [
+      row('Roundness', roundness.el, 'How circular an outline must be to become a tree'),
+      row('Only colours', colorFilter.el, 'Restrict replacement to outlines of these colours'),
+    ];
+    const forestOnly = [
+      row('Density', density.el, 'Canopy spacing — above 1× the crowns overlap'),
+      row('Min area', minArea.el, 'Ignore polygons smaller than this'),
+      row('Floor', floorOpacity.el, 'Shadow-coloured wash under the canopies'),
+    ];
 
     const symBody = el(
       'div',
       { class: 'pr-subblock' },
       row('Sprite set', spriteSet.el),
+      ...treeOnly,
+      ...forestOnly,
+      row('Min radius', minR.el),
+      row('Max radius', maxR.el),
       row('Scale', symScale.el),
       row('Size jitter', scaleJitter.el),
       row('Rotation jitter', rotJitter.el),
       row('Position jitter', posJitter.el),
       row('Seed', seed.el),
-      row('Min radius', minR.el),
-      row('Max radius', maxR.el),
-      row('Only colours', colorFilter.el, 'Restrict replacement to circles of these fills'),
+      row('Sun angle', sun.angleEl),
+      row('Shadow length', sun.lengthEl),
       symShadow.el,
     );
     symSec.body.append(row('Mode', symMode.el), symBody);
@@ -438,10 +485,17 @@ export function createInspector(store: Store): Inspector {
       seed.set(s.symbols.seed);
       minR.set(s.symbols.minRadius);
       maxR.set(s.symbols.maxRadius);
+      roundness.set(s.symbols.minCircularity);
+      density.set(s.symbols.density);
+      minArea.set(s.symbols.minArea);
+      floorOpacity.set(s.symbols.floorOpacity);
       colorFilter.set(s.symbols.colorFilter);
+      sun.sync(s.symbols.shadow);
       symShadow.sync(s.symbols.shadow);
       symBody.hidden = s.symbols.mode === 'none';
-      symSec.setBadge(s.symbols.mode === 'trees' ? 'trees' : null);
+      for (const r of treeOnly) r.hidden = s.symbols.mode !== 'trees';
+      for (const r of forestOnly) r.hidden = s.symbols.mode !== 'forest';
+      symSec.setBadge(s.symbols.mode === 'none' ? null : s.symbols.mode);
     });
     body.appendChild(symSec.el);
   }
@@ -612,6 +666,94 @@ export function createInspector(store: Store): Inspector {
     sync,
     destroy() {
       off();
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Sun vector                                                          */
+/* ------------------------------------------------------------------ */
+
+interface SunControls {
+  angleEl: HTMLElement;
+  lengthEl: HTMLElement;
+  sync(value: ShadowStyle): void;
+}
+
+/**
+ * Compass bearing of the sun, in degrees, for a shadow offset.
+ *
+ * Page space is y-down, so a bearing of 0° (north / up the page) throws its
+ * shadow straight *down* the page. The default presets sit near 315° — sun in
+ * the north-west, shadows to the south-east — which is what the sprites are
+ * lit for.
+ */
+function sunAngleOf(v: ShadowStyle): number {
+  const a = (Math.atan2(-v.offsetX, v.offsetY) * 180) / Math.PI;
+  return (a + 360) % 360;
+}
+
+/**
+ * "Sun angle" + "Shadow length" over the raw `offsetX` / `offsetY` pair.
+ *
+ * Nudging a shadow into place with two cartesian sliders is miserable; a
+ * bearing and a distance is how anyone actually thinks about a sun vector. The
+ * offsets stay the stored truth, and the raw pair is still editable in the
+ * shadow group underneath.
+ */
+function sunControls(
+  value: ShadowStyle,
+  patch: (p: DeepPartial<ShadowStyle>, continuous: boolean) => void,
+): SunControls {
+  let angle = sunAngleOf(value);
+  let length = Math.hypot(value.offsetX, value.offsetY);
+
+  const write = (continuous: boolean): void => {
+    const t = (angle * Math.PI) / 180;
+    const round = (n: number): number => Math.round(n * 100) / 100;
+    patch({ offsetX: round(-Math.sin(t) * length), offsetY: round(Math.cos(t) * length) }, continuous);
+  };
+
+  const angleCtl = slider({
+    min: 0,
+    max: 359,
+    step: 1,
+    value: angle,
+    suffix: '°',
+    onChange: (v, c) => {
+      angle = v;
+      write(c);
+    },
+  });
+  const lengthCtl = slider({
+    min: 0,
+    max: 40,
+    step: 0.5,
+    value: length,
+    suffix: 'pt',
+    onChange: (v, c) => {
+      length = v;
+      write(c);
+    },
+  });
+
+  return {
+    angleEl: angleCtl.el,
+    lengthEl: lengthCtl.el,
+    sync(v) {
+      const len = Math.hypot(v.offsetX, v.offsetY);
+      // Rounding the offsets on the way out means the bearing that comes back
+      // is a fraction of a degree off; snapping the slider to it would fight
+      // the drag. Only adopt a genuinely different vector (a preset change, an
+      // Offset X edit) — and never re-derive a bearing from a zero-length one.
+      if (Math.abs(len - length) > 0.26) length = len;
+      if (len > 1e-4) {
+        const a = sunAngleOf(v);
+        const delta = 180 - Math.abs(Math.abs(a - angle) - 180);
+        if (delta > 0.6) angle = a;
+      }
+      angleCtl.set(angle);
+      lengthCtl.set(length);
     },
   };
 }
