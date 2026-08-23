@@ -25,7 +25,7 @@ import {
 } from './canvas';
 import { encodePngStreaming, supportsStreamingPng } from './png';
 import { DEFAULT_MAX_TILE, type PlanRenderer, sharedRenderer } from './renderer';
-import { planBands } from './tiles';
+import { bandBudgetPx, planBands } from './tiles';
 
 export async function exportPngWith(
   renderer: PlanRenderer,
@@ -83,7 +83,7 @@ async function exportPngInto(
 
   /* ---- banded streaming ---- */
   const padPx = Math.ceil(prepared.padPt * scale);
-  const plan = planBands(width, height, maxTile, padPx);
+  const plan = planBands(width, height, maxTile, padPx, bandBudgetPx(width, padPx));
   const stride = width * 4;
   const band = new Uint8ClampedArray(stride * plan.bandHeight);
   const pool = new CanvasPool();
@@ -117,6 +117,10 @@ async function exportPngInto(
               originY: tile.oy - tile.pad,
               width: cw,
               height: ch,
+              contentX: tile.pad,
+              contentY: tile.pad,
+              contentW: tile.w,
+              contentH: tile.h,
             },
             options.signal,
           );

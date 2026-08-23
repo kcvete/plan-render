@@ -130,10 +130,17 @@ const MAX_PAD_PT = 512;
 const SPRITE_VARIANTS = 14;
 /**
  * Byte budget for cached per-layer rasters (see {@link PlanRenderer.layerCache}).
- * 320 MB is eight 3360×2100 RGBA buffers — a Retina 1680×1050 window with the
- * Moody preset fits; bigger windows degrade to caching fewer layers.
+ *
+ * Sized from the pass count, not a fixed number of layers. The 320 MB this used
+ * to be was derived as "eight 3360×2100 RGBA buffers", which predates the
+ * colour sub-rule split: Moody now plans 18 passes, 17 of them buffered or
+ * promoted, so a Retina 1680×1050 stage wants 17 × 3360 × 2100 × 4 ≈ 480 MB
+ * and the old budget ran out partway down the paint order. 640 MB covers that
+ * stage and a full-screen 16" MacBook (stage ≈ 2750 × 2100 device px, 394 MB).
+ * Past the budget the cache evicts least-recently-used entries rather than
+ * refusing the newcomer — see {@link PlanRenderer.storeRaster}.
  */
-const LAYER_CACHE_BYTES = 320 * 1024 * 1024;
+const LAYER_CACHE_BYTES = 640 * 1024 * 1024;
 /**
  * Byte budget for tinted texture tiles. Keys are `(size, colour, amount)` and
  * both colour and amount are live inspector controls, so one drag of the Tint
@@ -349,6 +356,16 @@ export interface TileGeom {
   originY: number;
   width: number;
   height: number;
+  /**
+   * The sub-rect of this tile the caller is going to keep, in device px.
+   * Export tiles are rendered with an effect-padding margin that is cropped
+   * off on copy-out; naming it here lets the post grade skip reading back and
+   * writing pixels that are about to be discarded. Defaults to the whole tile.
+   */
+  contentX?: number;
+  contentY?: number;
+  contentW?: number;
+  contentH?: number;
 }
 
 function setPageTransform(ctx: Ctx2D, g: TileGeom): void {
@@ -768,8 +785,13 @@ export class PlanRenderer implements Renderer {
    * layer alone and re-composites the rest from here. Bounded by
    * {@link LAYER_CACHE_BYTES}; entries are pool canvases held as "busy".
    */
-  private readonly rasterCache = new Map<string, { key: string; canvas: AnyCanvas; bytes: number }>();
+  private readonly rasterCache = new Map<
+    string,
+    { key: string; canvas: AnyCanvas; bytes: number; used: number }
+  >();
   private rasterCacheBytes = 0;
+  /** Monotonic tick stamped on every cache hit and store, for LRU eviction. */
+  private rasterCacheClock = 0;
   /**
    * Per-pass geometry census — path words and text runs — behind
    * {@link directWorkFor}. Depends only on the pass's items, so it survives
@@ -1450,7 +1472,7 @@ export class PlanRenderer implements Renderer {
           continue;
         }
 
-        const hit = caching ? this.rasterCache.get(prep.key) : undefined;
+        const hit = caching ? this.takeRaster(prep.key) : undefined;
         const fresh = !hit || hit.key !== cacheKey;
         let raster: AnyCanvas;
         if (!fresh) {
@@ -1482,7 +1504,7 @@ export class PlanRenderer implements Renderer {
         continue;
       }
 
-      const cached = caching ? this.rasterCache.get(prep.key) : undefined;
+      const cached = caching ? this.takeRaster(prep.key) : undefined;
       let composited: AnyCanvas;
       let buffer: AnyCanvas | null = null;
       let t2: number;
@@ -1545,7 +1567,12 @@ export class PlanRenderer implements Renderer {
     const tPost = now();
     profile.overlayMs = tPost - tOverlay;
 
-    applyPost(ctx, project.post, geom.width, geom.height);
+    applyPost(ctx, project.post, geom.width, geom.height, {
+      x: geom.contentX ?? 0,
+      y: geom.contentY ?? 0,
+      width: geom.contentW ?? geom.width,
+      height: geom.contentH ?? geom.height,
+    });
     resetCtx(ctx);
     profile.postMs = now() - tPost;
 
@@ -1606,15 +1633,47 @@ export class PlanRenderer implements Renderer {
     this.pool.release(previous.canvas);
   }
 
-  /** Keep `canvas` as the cached raster for one pass, or release it if it does not fit. */
+  /**
+   * Keep `canvas` as the cached raster for one pass, evicting least-recently-used
+   * entries to make room; release it if it cannot fit even so.
+   *
+   * The eviction matters more than the budget. Without it an over-budget stage
+   * simply refused every store once full, which is not a cache miss spread
+   * around — it is always the *same* tail-of-paint-order passes (Moody: the
+   * linework and all 144 text labels) starved forever, with nothing in the
+   * profile naming them. LRU turns that into an ordinary rotating miss.
+   */
   private storeRaster(passKey: string, key: string, canvas: AnyCanvas, bytes: number): void {
     this.dropRaster(passKey);
-    if (!this.layerCache || this.rasterCacheBytes + bytes > LAYER_CACHE_BYTES) {
+    if (!this.layerCache || bytes > LAYER_CACHE_BYTES) {
       this.pool.release(canvas);
       return;
     }
-    this.rasterCache.set(passKey, { key, canvas, bytes });
+    while (this.rasterCacheBytes + bytes > LAYER_CACHE_BYTES) {
+      let oldestKey: string | null = null;
+      let oldestUsed = Infinity;
+      for (const [k, entry] of this.rasterCache) {
+        if (entry.used < oldestUsed) {
+          oldestUsed = entry.used;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey === null) break;
+      this.dropRaster(oldestKey);
+    }
+    if (this.rasterCacheBytes + bytes > LAYER_CACHE_BYTES) {
+      this.pool.release(canvas);
+      return;
+    }
+    this.rasterCache.set(passKey, { key, canvas, bytes, used: ++this.rasterCacheClock });
     this.rasterCacheBytes += bytes;
+  }
+
+  /** A cached raster for one pass, stamped as just used. */
+  private takeRaster(passKey: string): { key: string; canvas: AnyCanvas } | undefined {
+    const entry = this.rasterCache.get(passKey);
+    if (entry) entry.used = ++this.rasterCacheClock;
+    return entry;
   }
 
   /**
@@ -1800,6 +1859,10 @@ export class PlanRenderer implements Renderer {
           originY: tile.oy - tile.pad,
           width: cw,
           height: ch,
+          contentX: tile.pad,
+          contentY: tile.pad,
+          contentW: tile.w,
+          contentH: tile.h,
         },
         opts.signal,
         false,

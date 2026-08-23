@@ -75,12 +75,30 @@ export interface BandPlan {
   bandHeight: number;
 }
 
+/**
+ * Pixel budget for one band buffer, chosen so the effect padding stays a small
+ * share of what is rendered.
+ *
+ * Every band is rendered `padPx` taller on each side and then cropped, so a
+ * short band pays that margin twice over a small amount of content: at 200 dpi
+ * of the sample page (9361 px wide, padPx 306) the old flat 12 Mpx budget gave
+ * 1281-row bands — 48% of every rendered tile was margin, and the six bands
+ * covered 109 Mpx for 62 Mpx of output. Targeting `10 × padPx` rows puts the
+ * margin under 20%. The ceiling is what actually bounds memory: the band is a
+ * plain `Uint8ClampedArray`, and 30 Mpx of it is 120 MB — still smaller than
+ * the tile canvases and per-pass buffers rendered alongside it.
+ */
+export function bandBudgetPx(width: number, padPx: number): number {
+  const wanted = Math.max(1, width) * Math.max(0, padPx) * 10;
+  return Math.max(12_000_000, Math.min(30_000_000, wanted));
+}
+
 export function planBands(
   width: number,
   height: number,
   maxTile: number,
   padPx: number,
-  /** Target pixels per band buffer — caps the RGBA row buffer we hold. */
+  /** Target pixels per band buffer — see {@link bandBudgetPx}. */
   budgetPx = 12_000_000,
 ): BandPlan {
   const pad = Math.max(0, Math.round(padPx));

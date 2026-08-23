@@ -34,13 +34,33 @@ function toneCurve(exposure: number, contrast: number): Uint8ClampedArray {
   return lut;
 }
 
-export function applyPost(ctx: Ctx2D, post: PostStyle, width: number, height: number): void {
+/**
+ * Grade a rectangle of `ctx`.
+ *
+ * The rect defaults to the whole canvas, and an export tile narrows it to the
+ * content the caller is going to keep. The grade is strictly per-pixel, so
+ * grading a sub-rect yields byte-identical pixels for that sub-rect — but a
+ * tile carries an effect-padding margin that is cropped away immediately
+ * afterwards, and reading it back is 43% of the graded pixels at 200 dpi.
+ */
+export function applyPost(
+  ctx: Ctx2D,
+  post: PostStyle,
+  width: number,
+  height: number,
+  rect?: { x: number; y: number; width: number; height: number },
+): void {
   if (isIdentityPost(post)) return;
+  const x = rect ? Math.max(0, Math.min(width, Math.floor(rect.x))) : 0;
+  const y = rect ? Math.max(0, Math.min(height, Math.floor(rect.y))) : 0;
+  const w = rect ? Math.max(0, Math.min(width - x, Math.ceil(rect.width))) : width;
+  const h = rect ? Math.max(0, Math.min(height - y, Math.ceil(rect.height))) : height;
+  if (w <= 0 || h <= 0) return;
   const saved = ctx.getTransform();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  const image = ctx.getImageData(0, 0, width, height);
+  const image = ctx.getImageData(x, y, w, h);
   applyPostToImageData(image, post);
-  ctx.putImageData(image, 0, 0);
+  ctx.putImageData(image, x, y);
   ctx.setTransform(saved);
 }
 
