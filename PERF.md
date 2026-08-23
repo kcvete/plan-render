@@ -395,3 +395,121 @@ Recorded rather than fixed. Re-measure with `npm run tile-blur` if a future
 preset pushes sigmas much higher (`level` 4 and 8 exist), or if the Canvas2D
 fallback ever becomes the default back-end — its blur is a different
 approximation and this measurement does not cover it.
+
+## Export overdraw, and a cache that starved its own tail (2026-08-23)
+
+Three items from the perf audit, all on the export path. Same script and
+machine as above for the interactive numbers (`npx tsx scripts/perf.ts --gpu`,
+1680×1050 @dpr 1, Moody); the 200 dpi export figure is `npm run test:engine`'s
+`exportPng at 200 dpi` check, which runs on **swiftshader**, one sample a side.
+
+| metric | before (`54568f3`) | after (`e9b5ce2`) |
+| --- | --- | --- |
+| `exportPng` 9361 × 6622 @200 dpi, swiftshader | 35.1 s | **31.1 s** |
+| pixels rendered for that export (padded tiles) | 108,961,990 (+75.8%) | **89,527,930 (+44.4%)** |
+| tiles / bands | 12 / 6 | **6 / 3** |
+| pixels the post grade reads back per export | 108,961,990 | **61,988,542** |
+| band row buffer | 46 MB | 109 MB |
+| full frame, same view, caches warm | 13 / 14 / 17 ms | 14 / 15 / 22 ms |
+| full frame, cold (caches cleared) | 92 / 100 / 106 ms | 89 / 99 / 107 ms |
+| slider drag: frames / worst stall | 12 / 26 ms | 12 / 28 ms |
+| pan (20 moves): wall / worst stall | 815 ms / 69 ms | 798 ms / 72 ms |
+| zoom (10 ticks): wall / crisp after | 567 / 192 ms | 564 / 190 ms |
+
+The interactive columns are unchanged, and that is the expected result — the
+single-tile preview path has `pad = 0`, so the grade rect is the whole canvas
+either way, and a 1680×1050 stage already fitted inside the raster budget. The
+movement is all on export.
+
+### What changed
+
+**The post grade no longer reads back the margin.** `renderTileInto` ended with
+`applyPost` over the *padded* tile, and every caller then threw the margin away
+— `exportPngInto` crops with `getImageData(pad, pad, w, h)`, `renderTiled` crops
+on copy-out. At 200 dpi `prepared.padPt` is 110 (the site shadow: blur × 3 +
+offset), so `padPx` is 306 and 43% of every graded pixel was discarded.
+`TileGeom` now carries an optional `contentX/Y/W/H`, the two tiled callers set
+it from `tile.pad`, and `applyPost` grades that rect. Lossless by construction:
+the grade is strictly per-pixel, so a sub-rect is byte-identical, and nothing
+downstream reads the margin after the grade.
+
+**The band budget is derived from the padding.** `planBands` capped a band at a
+flat 12 Mpx, which at 9361 px wide is 1281 rows — against 612 rows of padding
+per band, i.e. 48% of every rendered tile was margin, and the sixth band
+carried 217 content rows for the same 612. `bandBudgetPx(width, padPx)` targets
+`10 × padPx` rows (margin under 20%), clamped to 12–30 Mpx. The ceiling is what
+actually bounds memory here: the band is a plain `Uint8ClampedArray`, and even
+at 109 MB it is smaller than the 8192-wide tile canvas and the per-pass buffers
+rendered alongside it.
+
+**The raster cache evicts instead of refusing.** `LAYER_CACHE_BYTES` was 320 MB,
+documented as "eight 3360×2100 RGBA buffers" — a figure that predates the
+colour sub-rule split. Moody plans 18 passes, 17 buffered or promoted, so a
+Retina 1680×1050 stage wants ~480 MB and a full-screen 16" MacBook ~394 MB.
+Past the budget `storeRaster` simply released the newcomer, which is not a miss
+spread around: it is always the *same* tail-of-paint-order passes (`5R`,
+`5R#sk-water`, `5R#sk-orange` — the linework and all 144 labels) starved on
+every frame forever, with nothing in the profile naming them. The cache now
+stamps each entry on use and evicts least-recently-used until the newcomer
+fits, and the budget is 640 MB with the pass count written down next to it.
+
+### What did not move, and why
+
+* **Nothing interactive.** See above: `pad = 0` on the preview path.
+* **`out/demo-moody.png` is byte-identical** (sha256 `76b2a1d8…`). The
+  screenshot exports at 96 dpi, which is 4493 × 3179 — inside `maxTile`, so it
+  takes the single-canvas path and touches none of the three changes. The
+  engine test's `determinism` hash (`4dcd7771`) and the tiled-vs-single delta
+  (max 20, mean 0.006, 28 px over Δ16) are also unchanged, which is the check
+  that would catch a wrong grade rect or a bad band boundary.
+
+## Measured and rejected (2026-08-23)
+
+Four things that look like obvious wins on this codebase and are not. Recorded
+so the next audit does not spend a session re-measuring them.
+
+| candidate | measurement | verdict |
+| --- | --- | --- |
+| Stop `JSON.stringify`-ing hot cache keys | building the raster-cache key for all 18 Moody passes, including `JSON.stringify(style)` over 22,651 bytes, costs **0.0235 ms/frame** — 0.2% of a 13 ms warm frame. `batchesFor`'s three stringifies: 0.015 ms for all passes; `symbolPlan`'s: 0.006 ms; `clipSourceFor`'s 369-byte clip: 0.000 ms | not worth the key-hashing complexity |
+| Memoise `ctx.measureText` in `paintText` | all 144 text runs on the sheet measure in **0.03 ms** (119 of them distinct) | buys nothing |
+| `willReadFrequently: true` on the grade's canvas | `getImageData` at 1680×1050 becomes **8× slower** (56.9 ms vs 6.8 ms): the CPU-backed canvas re-uploads every `drawImage` of a GPU-backed source | actively harmful — do not |
+| Blur at reduced resolution; memoise sprite planning; keep IndexedDB off the render path | all three are already true — `MAX_SIGMA_PER_LEVEL` (18 px) in `blur.ts`, `symbolPlanCache` in `renderer.ts`, and `persist.ts` writes are debounced 1 s off a history commit while `assets/imported.ts` is only reached for `custom:` texture ids, which `assetWorker.ts` declines | nothing to do |
+
+The harness for the first two is a Playwright page-eval loop over
+`renderer.passesFor(project)`; the third is a two-canvas A/B on the same page.
+
+## Known and not taken
+
+Measured, real, and deliberately left — each is a large change against a
+determinism guarantee or a hot path, and the audit numbers are recorded here so
+the decision can be revisited with data rather than re-derived.
+
+* **Per-pass buffers are full-viewport whatever the pass covers.** The 17
+  buffered Moody passes hold 690% of page area of real content against 1700%
+  allocated — 59% of all per-pass buffer work is over empty space, and the
+  extremes are stark (`5R#sk-water` 0.6%, `7R` 2.5%, `11R#sh-hatch` 8.3% for
+  43,642 items). Restricting each buffer to (content bbox + effect/clip reach) ∩
+  tile is pixel-exact — `over` is associative and a zero source alpha leaves the
+  destination untouched for every separable blend — but it means threading a
+  rect origin through `prepare()`, `renderTileInto`, `EffectContext`, the clip
+  mask and the raster-cache key. Expected: cold frame 97 → 55–65 ms on GPU.
+* **The post grade is single-threaded and is 77–91% of a warm frame.** A CDP
+  profile over 40 warm renders: `getImageData` 8.2 ms/frame, the per-pixel loop
+  5.8 ms/frame, everything else under 0.2. At dpr 2 it is `post 38` of a
+  `tile total 60`. `applyPostToImageData` has no neighbourhood and no
+  accumulator, so splitting it into N row ranges across module workers is
+  bit-identical by construction — the determinism constraint is against
+  reproducing the integer maths in a shader, not against running the same JS on
+  more cores. Expected: 8 → ~3 ms at dpr 1, 38 → ~14 ms at dpr 2.
+* **The `Path2D` batch cache is keyed on raw `scale`.** A 3% zoom rebuilds 14
+  passes / 45,770 items / 26 ms of geometry that is scale-independent; only the
+  hairline clamp moves, and it only changes batch grouping when `1/scale`
+  crosses one of the pass's distinct source stroke widths. Bucketing the key on
+  those thresholds plus a 2–4 entry LRU would take the zoom-settle frame from
+  117 to ~91 ms. Medium risk: a wrong bucket boundary is a pixel change.
+* **PNG encoding blocks the main thread.** 2,285 ms of a 5,129 ms 200 dpi
+  export is the native deflate behind `await writer.write(out.slice())` —
+  ~380 ms of synchronous stall per band, where the user's clicks are. Moving
+  `encodePngStreaming` wholesale into a module worker (the band buffer is
+  already single-owner and transferable, so `out.slice()` disappears too) would
+  cost roughly nothing in wall time and remove every stall over ~50 ms.
