@@ -69,6 +69,8 @@ export interface PlanPanel extends Panel {
   /** Ids of the built-in presets, in menu order. */
   readonly presetIds: string[];
   setStatus(text: string): void;
+  /** Like {@link PlanPanel.setStatus}, but flagged as a failure. */
+  setError(text: string): void;
   setBusy(busy: boolean, progress?: number): void;
   fit(): void;
   /**
@@ -180,7 +182,7 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
 
   async function openFile(file: File, opts?: OpenFileOptions): Promise<void> {
     if (!cb.onOpenFile) {
-      store.setStatus('No PDF loader wired');
+      store.setError('No PDF loader wired');
       return;
     }
     store.setBusy(true);
@@ -189,7 +191,7 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
       await cb.onOpenFile(file, opts);
       store.setStatus(file.name);
     } catch (err) {
-      store.setStatus(`Failed to open ${file.name}: ${String(err)}`);
+      store.setError(`Failed to open ${file.name}: ${String(err)}`);
     } finally {
       store.setBusy(false);
     }
@@ -220,7 +222,7 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
         (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'),
       );
       if (file) void openFile(file);
-      else store.setStatus('That was not a PDF');
+      else store.setError('That was not a PDF');
     }),
   );
 
@@ -297,6 +299,10 @@ export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel {
     },
 
     applyPresetById,
+
+    setError(text) {
+      store.setError(text);
+    },
 
     setStatus(text) {
       store.setStatus(text);

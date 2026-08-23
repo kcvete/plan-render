@@ -26,12 +26,55 @@ type Change<T> = (value: T, continuous: boolean) => void;
 /* Layout                                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Every focusable thing a control factory can put in a row.
+ *
+ * `[tabindex]` is deliberately absent: nothing in this file makes a focusable
+ * non-form element, and matching it would drag in unrelated widgets.
+ */
+const FOCUSABLE = 'input, select, textarea, button';
+/** Source of unique ids for the `label[for]` links {@link row} mints. */
+let controlIdSeq = 0;
+
+/**
+ * Give a row's controls the row label as their accessible name.
+ *
+ * `row()` renders the label as a *sibling* of the control, so without this a
+ * screen reader reads the whole inspector as an undifferentiated list of
+ * "slider" and "edit text" — 137 controls with no name between them. The first
+ * focusable field gets `label[for]`; the rest — a slider's numeric readout, a
+ * colour picker's hex field — get an `aria-label` derived from the same
+ * string, since a `<label>` can only point at one control. Fields already
+ * inside a `<label>` (what `checkbox()` builds) or already named are skipped.
+ */
+function nameRowControls(labelEl: HTMLElement, text: string, control: HTMLElement): void {
+  const found: HTMLElement[] = [];
+  if (control.matches(FOCUSABLE)) found.push(control);
+  found.push(...control.querySelectorAll<HTMLElement>(FOCUSABLE));
+  const unnamed = found.filter(
+    (c) => !c.closest('label') && !c.getAttribute('aria-label') && !c.id,
+  );
+  const first = unnamed.shift();
+  if (!first) return;
+  first.id = `pr-c${++controlIdSeq}`;
+  (labelEl as HTMLLabelElement).htmlFor = first.id;
+  for (const c of unnamed) {
+    // Buttons carry their own name (icon title, text content), and calling a
+    // palette chip "Fill colour" would be a lie. Only silent fields need one.
+    if (c.tagName === 'BUTTON') continue;
+    const suffix = c.classList.contains('pr-hex') ? 'hex' : 'value';
+    c.setAttribute('aria-label', `${text} ${suffix}`);
+  }
+}
+
 /** A labelled row: `label` on the left, control on the right. */
 export function row(label: string, control: HTMLElement, hint?: string): HTMLElement {
+  const labelEl = el('label', { class: 'pr-row-label', text: label });
+  nameRowControls(labelEl, label, control);
   return el(
     'div',
     { class: 'pr-row', title: hint },
-    el('label', { class: 'pr-row-label', text: label }),
+    labelEl,
     el('div', { class: 'pr-row-control' }, control),
   );
 }
@@ -364,6 +407,85 @@ export function installMenuCloser(): void {
   });
 }
 
+/**
+ * Make a button + `.pr-tex-menu` pair behave like a listbox for the keyboard.
+ *
+ * The markup is a trigger button and a div of buttons, which announces as
+ * "button" and nothing else, and the app's Tab handler does not reach into the
+ * menu. This wires the arrow keys, Home/End and Escape, moves focus into the
+ * menu on open and back to the trigger on close, and adds the roles that make
+ * the open state audible. `inspector.ts` builds its own imported-asset picker
+ * from the same markup and shares this.
+ *
+ * The caller owns `open`/`close` because the two pickers differ in what else
+ * they do there (the imported one repopulates its list).
+ */
+export function wireTexMenuKeys(
+  button: HTMLElement,
+  menu: HTMLElement,
+  isOpen: () => boolean,
+  open: () => void,
+  close: () => void,
+): void {
+  button.setAttribute('aria-haspopup', 'listbox');
+  button.setAttribute('aria-expanded', 'false');
+  menu.setAttribute('role', 'listbox');
+
+  const items = (): HTMLElement[] => [...menu.querySelectorAll<HTMLElement>('.pr-tex-item')];
+  const focusAt = (i: number): void => {
+    const list = items();
+    if (list.length === 0) return;
+    const wrapped = ((i % list.length) + list.length) % list.length;
+    list[wrapped].focus();
+  };
+  const step = (delta: number): void => {
+    const list = items();
+    const at = list.indexOf(document.activeElement as HTMLElement);
+    focusAt(at < 0 ? (delta > 0 ? 0 : list.length - 1) : at + delta);
+  };
+
+  on(button, 'keydown', (ev) => {
+    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!isOpen()) open();
+    focusAt(ev.key === 'ArrowDown' ? 0 : items().length - 1);
+  });
+  on(menu, 'keydown', (ev) => {
+    switch (ev.key) {
+      case 'ArrowDown':
+        step(1);
+        break;
+      case 'ArrowUp':
+        step(-1);
+        break;
+      case 'Home':
+        focusAt(0);
+        break;
+      case 'End':
+        focusAt(items().length - 1);
+        break;
+      case 'Escape':
+        close();
+        button.focus();
+        break;
+      default:
+        return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+  });
+}
+
+/** Reflect open state on the trigger and give the menu items listbox roles. */
+export function markTexMenuState(button: HTMLElement, menu: HTMLElement, open: boolean): void {
+  button.setAttribute('aria-expanded', String(open));
+  for (const item of menu.querySelectorAll<HTMLElement>('.pr-tex-item')) {
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', String(item.classList.contains('is-active')));
+  }
+}
+
 /** Dropdown of texture swatches with thumbnails. */
 export function textureSelect(
   value: TextureId,
@@ -411,18 +533,26 @@ export function textureSelect(
     for (const item of menu.querySelectorAll<HTMLElement>('.pr-tex-item')) {
       item.classList.toggle('is-active', item.dataset.texture === current);
     }
+    markTexMenuState(button, menu, !menu.hidden);
   }
 
   const wrap = el('div', { class: 'pr-tex' }, button, menu);
-  const close = (): void => {
-    menu.hidden = true;
-    wrap.classList.remove('is-open');
+  const setOpen = (open: boolean): void => {
+    menu.hidden = !open;
+    wrap.classList.toggle('is-open', open);
+    markTexMenuState(button, menu, open);
   };
+  const close = (): void => setOpen(false);
   on(button, 'click', (ev) => {
     ev.stopPropagation();
-    menu.hidden = !menu.hidden;
-    wrap.classList.toggle('is-open', !menu.hidden);
+    setOpen(menu.hidden);
   });
+  on(menu, 'click', () => {
+    // A click on an item closes the menu; put focus back where it started so
+    // the next Tab continues from the picker rather than from <body>.
+    button.focus();
+  });
+  wireTexMenuKeys(button, menu, () => !menu.hidden, () => setOpen(true), close);
   installMenuCloser();
 
   paintButton();

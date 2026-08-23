@@ -5,7 +5,15 @@
  * host page. Dark, quiet chrome: the plan is the only saturated thing on screen.
  */
 
-.pr-app {
+/*
+ * Design tokens.
+ *
+ * Declared on both roots because the start overlay is fixed-position and
+ * sits outside `.pr-app` in the DOM — it used to carry its own copy of the
+ * palette as raw hex, which meant changing a token here silently missed it.
+ */
+.pr-app,
+.pr-start {
   --pr-bg: #131416;
   --pr-panel: #1b1d20;
   --pr-panel-2: #212429;
@@ -13,14 +21,23 @@
   --pr-line-soft: #24272c;
   --pr-text: #dcdfe4;
   --pr-text-dim: #8f959e;
-  --pr-text-faint: #666c75;
+  /* 4.52:1 on --pr-panel. Every count, unit, hint and empty-state message in
+     the app is this colour at 10–11.5px, so it has to clear the 4.5:1 floor. */
+  --pr-text-faint: #7e858f;
   --pr-accent: #7fb069;
   --pr-accent-dim: #5d8b4c;
   --pr-blue: #6f9fd8;
   --pr-danger: #d2705c;
+  /* Repeated UI colours that used to be spelled as raw hex 2–7 times each. */
+  --pr-hover: #2a2e34;
+  --pr-input-bg: #16181b;
+  --pr-track: #33383f;
+  --pr-line-hover: #3a3f47;
   --pr-radius: 6px;
   --pr-row-h: 26px;
+}
 
+.pr-app {
   position: relative;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
@@ -44,7 +61,14 @@
   box-sizing: border-box;
 }
 
-.pr-app [hidden] {
+/*
+ * The start overlay is fixed-position and lives *outside* .pr-app, so it needs
+ * its own guard: several of its rules set `display` unconditionally, which
+ * beats the UA's `[hidden] { display: none }` and once left a dead "Resume
+ * last session" button visible on a fresh profile.
+ */
+.pr-app [hidden],
+.pr-start [hidden] {
   display: none !important;
 }
 
@@ -133,6 +157,20 @@
   text-overflow: ellipsis;
 }
 
+/*
+ * A failure gets the danger colour, room to wrap onto a second line and a
+ * title attribute with the full text (topbar.ts). It used to arrive in the
+ * same dim grey as "Rendered in 329 ms", clipped at 280px — a third of a
+ * typical export error was simply not on screen.
+ */
+.pr-status.is-error {
+  max-width: 420px;
+  color: var(--pr-danger);
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.25;
+}
+
 .pr-progress {
   position: absolute;
   left: 0;
@@ -178,7 +216,7 @@
   transition: background 0.12s, border-color 0.12s;
 }
 
-.pr-btn:hover { background: #2a2e34; border-color: #3a3f47; }
+.pr-btn:hover { background: var(--pr-hover); border-color: var(--pr-line-hover); }
 .pr-btn:active { transform: translateY(0.5px); }
 .pr-btn:focus-visible { outline: 2px solid var(--pr-accent-dim); outline-offset: 1px; }
 
@@ -207,7 +245,7 @@
   cursor: pointer;
 }
 
-.pr-mini-btn:hover { color: var(--pr-text); background: #2a2e34; }
+.pr-mini-btn:hover { color: var(--pr-text); background: var(--pr-hover); }
 
 .pr-select,
 .pr-text,
@@ -218,13 +256,13 @@
   padding: 0 6px;
   border: 1px solid var(--pr-line);
   border-radius: 4px;
-  background: #16181b;
+  background: var(--pr-input-bg);
   color: var(--pr-text);
   font: inherit;
 }
 
 .pr-select { padding-right: 4px; cursor: pointer; }
-.pr-select:hover { border-color: #3a3f47; }
+.pr-select:hover { border-color: var(--pr-line-hover); }
 
 .pr-text:focus,
 .pr-num:focus,
@@ -291,6 +329,18 @@
 .pr-hint {
   color: var(--pr-text-faint);
   font-size: 10.5px;
+  /*
+   * Wraps. The inspector appends whole sentences with this class ("This layer
+   * mixes colour classes. Make a rule per colour…"); `nowrap` cut them off
+   * mid-word with no ellipsis and grew the panel a horizontal scrollbar.
+   * The single-token uses that do want one line opt in below.
+   */
+  white-space: normal;
+}
+
+/* Counts and status words — one token, one line. */
+.pr-panel-head .pr-hint,
+.pr-hint-nowrap {
   white-space: nowrap;
 }
 
@@ -491,7 +541,7 @@
   padding: 2px;
   border: 1px solid var(--pr-line);
   border-radius: 6px;
-  background: #16181b;
+  background: var(--pr-input-bg);
 }
 
 .pr-seg-btn {
@@ -545,8 +595,21 @@
 
 .pr-section-body { display: none; padding: 4px 12px 10px; }
 .pr-section.is-open > .pr-section-body { display: block; }
-.pr-section.is-disabled .pr-section-body { opacity: 0.45; }
-.pr-section.is-disabled .pr-checkwrap { opacity: 1; }
+/*
+ * Dimming alone left every slider inside clickable and tab-reachable, so a
+ * section that reads as off could still be edited to no effect. The enable
+ * toggle itself keeps full opacity and stays live.
+ */
+.pr-section.is-disabled .pr-section-body { opacity: 0.45; pointer-events: none; }
+.pr-section.is-disabled .pr-checkwrap { opacity: 1; pointer-events: auto; }
+
+/* Applied by inspector.ts where a group is present but cannot be edited yet. */
+.is-inert { opacity: 0.45; pointer-events: none; }
+/* One colour rule's card in the Colours list. */
+.pr-rule-card { border-left: 2px solid var(--pr-accent-dim); }
+.pr-mini-btn:disabled { opacity: 0.35; cursor: default; }
+/* Hidden file inputs: <input type=file> is driven by a button next to it. */
+.pr-hidden-file { display: none; }
 
 .pr-subblock {
   margin: 6px 0 2px;
@@ -596,7 +659,7 @@
 .pr-range::-webkit-slider-runnable-track {
   height: 3px;
   border-radius: 2px;
-  background: #33383f;
+  background: var(--pr-track);
 }
 
 .pr-range::-webkit-slider-thumb {
@@ -612,7 +675,7 @@
 
 .pr-range:hover::-webkit-slider-thumb { background: var(--pr-accent); }
 
-.pr-range::-moz-range-track { height: 3px; border-radius: 2px; background: #33383f; }
+.pr-range::-moz-range-track { height: 3px; border-radius: 2px; background: var(--pr-track); }
 .pr-range::-moz-range-thumb {
   width: 11px;
   height: 11px;
@@ -659,7 +722,7 @@
   margin: 0;
   border: 1px solid #464c55;
   border-radius: 3px;
-  background: #16181b;
+  background: var(--pr-input-bg);
   cursor: pointer;
   flex: 0 0 auto;
   position: relative;
@@ -692,13 +755,13 @@
   padding: 0 6px;
   border: 1px solid var(--pr-line);
   border-radius: 4px;
-  background: #16181b;
+  background: var(--pr-input-bg);
   color: var(--pr-text);
   font: inherit;
   cursor: pointer;
 }
 
-.pr-tex-button:hover { border-color: #3a3f47; }
+.pr-tex-button:hover { border-color: var(--pr-line-hover); }
 .pr-tex.is-open .pr-tex-button { border-color: var(--pr-accent-dim); }
 .pr-tex-button > svg { margin-left: auto; color: var(--pr-text-faint); transform: rotate(90deg); }
 
@@ -749,7 +812,7 @@
   text-align: left;
 }
 
-.pr-tex-item:hover { background: #2a2e34; }
+.pr-tex-item:hover { background: var(--pr-hover); }
 .pr-tex-item.is-active { background: #2f3a2c; }
 .pr-tex-item .pr-tex-thumb { width: 20px; height: 20px; }
 
@@ -841,7 +904,7 @@
   border-top: 1px solid #262a30;
   border-radius: 0 0 4px 4px;
 }
-.pr-tex-add:hover { color: var(--pr-text); background: #2a2e34; }
+.pr-tex-add:hover { color: var(--pr-text); background: var(--pr-hover); }
 .pr-tex-add > svg { width: 20px; flex: 0 0 20px; }
 
 .pr-tex-del {
@@ -853,7 +916,7 @@
   border-radius: 3px;
   cursor: pointer;
 }
-.pr-tex-del:hover { color: var(--pr-danger, #d98878); background: #33383f; }
+.pr-tex-del:hover { color: var(--pr-danger, #d98878); background: var(--pr-track); }
 
 .pr-tex.is-drop .pr-tex-button {
   border-color: var(--pr-accent-dim);
@@ -979,12 +1042,12 @@
    inheriting the panel's custom properties. */
 .pr-start {
   --s-bg: rgba(15, 16, 18, 0.94);
-  --s-panel: #1b1d20;
-  --s-panel-2: #212429;
-  --s-line: #2c3036;
-  --s-text: #dcdfe4;
-  --s-text-dim: #8f959e;
-  --s-accent: #7fb069;
+  --s-panel: var(--pr-panel);
+  --s-panel-2: var(--pr-panel-2);
+  --s-line: var(--pr-line);
+  --s-text: var(--pr-text);
+  --s-text-dim: var(--pr-text-dim);
+  --s-accent: var(--pr-accent);
 
   position: fixed;
   inset: 0;
@@ -1014,7 +1077,7 @@
 .pr-start-card {
   width: min(620px, 100%);
   padding: 26px 26px 20px;
-  background: linear-gradient(180deg, #212429, var(--s-panel));
+  background: linear-gradient(180deg, var(--pr-panel-2), var(--s-panel));
   border: 1px solid var(--s-line);
   border-radius: 10px;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
@@ -1045,20 +1108,20 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: #24272c;
+  background: var(--pr-line-soft);
   color: var(--s-text);
-  border: 1px solid #33383f;
+  border: 1px solid var(--pr-track);
   border-radius: 6px;
   font: inherit;
   cursor: pointer;
 }
 
 .pr-start-actions .pr-btn:hover {
-  background: #2a2e34;
+  background: var(--pr-hover);
 }
 
 .pr-start-actions .pr-btn-accent {
-  background: linear-gradient(180deg, #79a866, #5d8b4c);
+  background: linear-gradient(180deg, #79a866, var(--pr-accent-dim));
   border-color: #4c7440;
   color: #f2f6ef;
   font-weight: 600;
@@ -1113,7 +1176,7 @@
   width: 100%;
   aspect-ratio: 16 / 10;
   object-fit: cover;
-  background: #16181b;
+  background: var(--pr-input-bg);
   border-bottom: 1px solid var(--s-line);
 }
 
@@ -1216,7 +1279,7 @@
 }
 
 .pr-start-close:hover {
-  background: #2a2e34;
+  background: var(--pr-hover);
   color: var(--s-text);
 }
 
@@ -1274,7 +1337,7 @@
   cursor: pointer;
 }
 
-.pr-place-btn:hover { color: var(--pr-text); background: #2a2e34; }
+.pr-place-btn:hover { color: var(--pr-text); background: var(--pr-hover); }
 
 .pr-place-btn.is-armed {
   color: var(--pr-bg);
@@ -1316,7 +1379,9 @@
 
 .pr-hud-btn.is-active {
   background: var(--pr-accent);
-  color: #fff;
+  /* Not #fff — white on the accent is 2.53:1. The sibling armed state,
+     .pr-place-btn.is-armed, already solves this the same way at 7.30:1. */
+  color: var(--pr-bg);
 }
 
 /* The `?` overlay. Fixed rather than absolute so it is centred on the window
@@ -1443,3 +1508,40 @@
 }
 
 .pr-btn-danger:hover { background: var(--pr-danger); color: #fff; }
+
+/* ------------------------------------------------------------------ */
+/* Focus                                                               */
+/* ------------------------------------------------------------------ */
+
+/*
+ * One ring for everything the keyboard can reach.
+ *
+ * The stylesheet used to style focus on exactly three selectors, so a keyboard
+ * user saw Chrome's bright blue system ring on most of the dark chrome and an
+ * app-green one on a few things — including a green glow on a <select> and a
+ * blue ring on the texture picker directly under it, which looks like a bug.
+ * The two selectors that already have a bespoke treatment keep it.
+ */
+.pr-app :is(
+    .pr-mini-btn,
+    .pr-hud-btn,
+    .pr-seg-btn,
+    .pr-tex-button,
+    .pr-tex-item,
+    .pr-tex-add,
+    .pr-tex-del,
+    .pr-eye,
+    .pr-section-head,
+    .pr-range,
+    .pr-check,
+    .pr-color,
+    .pr-pal-chip,
+    .pr-chip,
+    .pr-place-btn,
+    .pr-label-row,
+    .pr-hint-banner-close
+  ):focus-visible,
+.pr-start :is(.pr-btn, .pr-start-item, .pr-start-clear, .pr-start-close):focus-visible {
+  outline: 2px solid var(--pr-accent-dim);
+  outline-offset: 1px;
+}

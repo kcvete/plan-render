@@ -98,7 +98,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
 
   /* --- open ---------------------------------------------------------- */
   const fileInput = el('input', {
-    class: 'pr-file',
+    class: 'pr-hidden-file',
     attrs: { type: 'file', accept: 'application/pdf,.pdf' },
   });
   fileInput.hidden = true;
@@ -277,7 +277,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
 
   /* --- preset JSON ---------------------------------------------------- */
   const importInput = el('input', {
-    class: 'pr-file',
+    class: 'pr-hidden-file',
     attrs: { type: 'file', accept: 'application/json,.json' },
   });
   importInput.hidden = true;
@@ -302,7 +302,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
           cb.onImport(result.project);
           store.setStatus(`${importSummary(file.name, result)}`);
         })
-        .catch((err: unknown) => store.setStatus(`Import failed: ${String(err)}`));
+        .catch((err: unknown) => store.setError(`Import failed: ${String(err)}`));
     }),
   );
   const importBtn = iconButton('upload', 'Import preset JSON', () => importInput.click());
@@ -346,7 +346,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
         const count = assets.textures.length + assets.spriteSets.length;
         save(count > 0 ? { ...project, assets } : { ...project, assets: undefined });
       })
-      .catch((err: unknown) => store.setStatus(`Export failed: ${String(err)}`));
+      .catch((err: unknown) => store.setError(`Export failed: ${String(err)}`));
   });
 
   /* --- PNG export ----------------------------------------------------- */
@@ -443,7 +443,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
           `${((performance.now() - started) / 1000).toFixed(1)} s`,
       );
     } catch (err) {
-      store.setStatus(`PDF export failed: ${String(err)}`);
+      store.setError(`PDF export failed: ${String(err)}`);
     } finally {
       pdfBusy = false;
       exportPdfBtn.disabled = false;
@@ -580,7 +580,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
     const doc = store.doc;
     const project = store.project;
     if (!doc || !project) {
-      store.setStatus('Open a PDF before exporting DXF');
+      store.setError('Open a PDF before exporting DXF');
       return;
     }
     const request: DxfExportRequest = {
@@ -615,7 +615,7 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
           (result.images.length > 0 ? `, ${result.images.length} raster(s)` : ''),
       );
     } catch (err) {
-      store.setStatus(`DXF export failed: ${String(err)}`);
+      store.setError(`DXF export failed: ${String(err)}`);
     } finally {
       store.setBusy(false);
       dxfBtn.disabled = false;
@@ -697,6 +697,9 @@ export function createTopBar(store: Store, cb: TopBarCallbacks): TopBar {
         updatePageSelect();
       } else if (event === 'status') {
         status.textContent = state.status;
+        status.classList.toggle('is-error', state.statusIsError);
+        // The full text, for the third of a long error the bar cannot show.
+        status.title = state.statusIsError ? state.status : '';
         progress.hidden = !state.busy;
         const bar = progress.firstElementChild as HTMLElement | null;
         if (bar) {

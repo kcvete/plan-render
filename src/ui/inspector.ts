@@ -1113,7 +1113,6 @@ export function createInspector(store: Store): Inspector {
     });
 
     sec.el.classList.add('pr-rule-card');
-    sec.el.style.borderLeft = '2px solid var(--pr-accent-dim)';
     return sec.el;
   }
 
@@ -1298,8 +1297,6 @@ export function createInspector(store: Store): Inspector {
       const inert = census !== null && census.fillableItems === 0 && override === 'source';
       noFillHint.hidden = !inert;
       paintGroup.classList.toggle('is-inert', inert);
-      paintGroup.style.opacity = inert ? '0.45' : '';
-      paintGroup.style.pointerEvents = inert ? 'none' : '';
       fillSec.setBadge(
         override !== 'source'
           ? `${s.fill.mode === 'none' ? 'source' : s.fill.mode} · ${override}`
@@ -1380,7 +1377,7 @@ export function createInspector(store: Store): Inspector {
       strokeOpacity.set(s.stroke.opacity);
       strokeBlend.set(s.stroke.blend);
       widthRow.hidden = s.stroke.useSourceWidth;
-      strokeSec.el.classList.toggle('is-disabled', !s.stroke.enabled);
+      setSectionDisabled(strokeSec.el, !s.stroke.enabled);
       strokeSec.setBadge(s.stroke.enabled ? null : 'hidden');
     });
     els.push(strokeSec.el);
@@ -1733,7 +1730,7 @@ export function createInspector(store: Store): Inspector {
       colorRow.hidden = s.text.mode !== 'color';
       haloBody.hidden = !s.text.halo.enabled;
       controls.hidden = !s.text.visible;
-      sec.el.classList.toggle('is-disabled', !s.text.visible || labels === 0);
+      setSectionDisabled(sec.el, !s.text.visible || labels === 0);
       sec.setBadge(!s.text.visible ? 'hidden' : s.text.halo.enabled ? 'halo' : null);
     });
 
@@ -2081,6 +2078,20 @@ export function createInspector(store: Store): Inspector {
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Mark a section as disabled: dimmed *and* out of the keyboard's reach.
+ *
+ * `is-disabled` only ever dimmed the body, so every slider inside a section
+ * that reads as off stayed focusable and editable to no effect. `inert` on the
+ * body takes it out of the tab order and out of the accessibility tree; the
+ * enable toggle lives in the section head, so it is unaffected.
+ */
+function setSectionDisabled(sectionEl: HTMLElement, disabled: boolean): void {
+  sectionEl.classList.toggle('is-disabled', disabled);
+  const body = sectionEl.querySelector<HTMLElement>('.pr-section-body');
+  if (body) body.inert = disabled;
+}
+
 function miniButton(
   label: string,
   title: string,
@@ -2093,7 +2104,6 @@ function miniButton(
     attrs: { type: 'button', title },
   });
   button.disabled = disabled;
-  if (disabled) button.style.opacity = '0.35';
   on(button, 'click', onClick);
   return button;
 }

@@ -577,7 +577,7 @@ async function switchPage(page: number): Promise<void> {
     await renderNow();
   } catch (err) {
     console.error(err);
-    panel.setStatus(`Could not open page ${target}: ${String(err)}`);
+    panel.setError(`Could not open page ${target}: ${String(err)}`);
     // The failed load detached our copy; put the UI's page number back.
     panel.store.setPage(docPage, docPageCount);
   } finally {
@@ -655,7 +655,7 @@ async function paint(req: RenderRequest): Promise<void> {
   } catch (err) {
     if (abort.signal.aborted) return; // superseded — expected
     console.error(err);
-    panel.setStatus(`Render failed: ${String(err)}`);
+    panel.setError(`Render failed: ${String(err)}`);
   }
 }
 
@@ -746,7 +746,7 @@ async function runExport(dpi: number): Promise<void> {
     );
   } catch (err) {
     console.error(err);
-    panel.setStatus(`Export failed: ${String(err)}`);
+    panel.setError(`Export failed: ${String(err)}`);
   }
 }
 
@@ -800,7 +800,7 @@ export async function exportAllPresets(dpi: number): Promise<number> {
     );
   } catch (err) {
     console.error(err);
-    panel.setStatus(`Export all presets failed: ${String(err)}`);
+    panel.setError(`Export all presets failed: ${String(err)}`);
   } finally {
     if (before) {
       project = before;

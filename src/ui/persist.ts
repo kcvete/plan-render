@@ -491,7 +491,7 @@ export function createStartPanel(cb: StartPanelCallbacks): StartPanel {
   let confirmingClear = false;
 
   const fileInput = el('input', {
-    class: 'pr-file',
+    class: 'pr-hidden-file',
     attrs: { type: 'file', accept: 'application/pdf,.pdf' },
   });
   fileInput.hidden = true;

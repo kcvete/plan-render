@@ -241,8 +241,15 @@ function dot(title: string, color: string): HTMLElement {
   return el('span', { class: 'pr-dot', title, style: { background: color } });
 }
 
+/**
+ * Item count for the layer list: `938`, `1.2k`, `44k`.
+ *
+ * The two branches used to compute the same expression, so the sample plan's
+ * 43,642-item layer read `43.6k` — a decimal nobody needs at that magnitude,
+ * in a column that is otherwise `tabular-nums` narrow.
+ */
 function formatCount(n: number): string {
-  if (n >= 10_000) return `${(n / 1000).toFixed(1)}k`;
+  if (n >= 10_000) return `${Math.round(n / 1000)}k`;
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
   return String(n);
 }

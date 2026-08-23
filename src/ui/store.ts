@@ -79,6 +79,8 @@ export interface UiState {
   dpi: ExportDpi;
   presetId: string;
   status: string;
+  /** Is {@link UiState.status} a failure the user has to see? */
+  statusIsError: boolean;
   busy: boolean;
   /** 0..1 while `busy`, or -1 for indeterminate. */
   progress: number;
@@ -152,6 +154,7 @@ export class Store {
       dpi: 150,
       presetId: 'moody',
       status: '',
+      statusIsError: false,
       busy: false,
       progress: -1,
       pageIndex: 1,
@@ -397,6 +400,27 @@ export class Store {
     return true;
   }
 
+  /**
+   * Swap in a new project and record it.
+   *
+   * The four steps — state swap, `project` event, history commit, render
+   * schedule — have to happen in this order and all of them have to happen;
+   * a `patchX` that forgot `schedule()` would edit the project and never
+   * repaint, which nothing type-checks. Every patch method now computes only
+   * its `next` and calls this.
+   */
+  private applyProject(
+    next: Project,
+    key: string,
+    label: string,
+    continuous: boolean,
+  ): void {
+    this.state = { ...this.state, project: next };
+    this.emit('project');
+    this.commit(next, 'push', { key, label, coalesce: continuous });
+    this.schedule(continuous);
+  }
+
   /** Apply a deep patch to one layer's style. */
   patchStyle(
     layerId: string,
@@ -409,16 +433,14 @@ export class Store {
       ...project,
       styles: { ...project.styles, [layerId]: mergeStyle(styleFor(project, layerId), patch) },
     };
-    this.state = { ...this.state, project: next };
-    this.emit('project');
-    this.commit(next, 'push', {
+    this.applyProject(
+      next,
       // Per layer *and* per control: dragging opacity on one layer then on
       // another is two undo steps, not one merged blur.
-      key: coalesceKey(`style:${layerId}`, patch),
-      label: patchLabel(patch),
-      coalesce: opts.continuous === true,
-    });
-    this.schedule(opts.continuous === true);
+      coalesceKey(`style:${layerId}`, patch),
+      patchLabel(patch),
+      opts.continuous === true,
+    );
   }
 
   patchBackground(
@@ -428,14 +450,12 @@ export class Store {
     const project = this.state.project;
     if (!project) return;
     const next: Project = { ...project, background: mergeStyle(project.background, patch) };
-    this.state = { ...this.state, project: next };
-    this.emit('project');
-    this.commit(next, 'push', {
-      key: coalesceKey('background', patch),
-      label: `background ${patchLabel(patch)}`,
-      coalesce: opts.continuous === true,
-    });
-    this.schedule(opts.continuous === true);
+    this.applyProject(
+      next,
+      coalesceKey('background', patch),
+      `background ${patchLabel(patch)}`,
+      opts.continuous === true,
+    );
   }
 
   /**
@@ -448,14 +468,12 @@ export class Store {
     const project = this.state.project;
     if (!project) return;
     const next: Project = { ...project, clip: mergeStyle(project.clip ?? defaultClip(), patch) };
-    this.state = { ...this.state, project: next };
-    this.emit('project');
-    this.commit(next, 'push', {
-      key: coalesceKey('clip', patch),
-      label: `clip ${patchLabel(patch)}`,
-      coalesce: opts.continuous === true,
-    });
-    this.schedule(opts.continuous === true);
+    this.applyProject(
+      next,
+      coalesceKey('clip', patch),
+      `clip ${patchLabel(patch)}`,
+      opts.continuous === true,
+    );
   }
 
   /**
@@ -474,14 +492,12 @@ export class Store {
     if (!project) return;
     const base = resolveAnnotations(project, this.state.doc?.pageSize);
     const next: Project = { ...project, annotations: mergeStyle(base, patch) };
-    this.state = { ...this.state, project: next };
-    this.emit('project');
-    this.commit(next, 'push', {
-      key: coalesceKey('annotations', patch),
-      label: patchLabel(patch),
-      coalesce: opts.continuous === true,
-    });
-    this.schedule(opts.continuous === true);
+    this.applyProject(
+      next,
+      coalesceKey('annotations', patch),
+      patchLabel(patch),
+      opts.continuous === true,
+    );
   }
 
   /** Set the plan-scale denominator (`500` for M 1:500). Clears "auto-detected". */
@@ -490,24 +506,19 @@ export class Store {
     if (!project || !Number.isFinite(denominator) || denominator <= 0) return;
     if (project.scale?.denominator === denominator && project.scale.detected === false) return;
     const next: Project = { ...project, scale: { denominator, detected: false } };
-    this.state = { ...this.state, project: next };
-    this.emit('project');
-    this.commit(next, 'push', { key: 'scale', label: `scale 1:${denominator}` });
-    this.schedule(false);
+    this.applyProject(next, 'scale', `scale 1:${denominator}`, false);
   }
 
   patchPost(patch: DeepPartial<PostStyle>, opts: { continuous?: boolean } = {}): void {
     const project = this.state.project;
     if (!project) return;
     const next: Project = { ...project, post: mergeStyle(project.post, patch) };
-    this.state = { ...this.state, project: next };
-    this.emit('project');
-    this.commit(next, 'push', {
-      key: coalesceKey('post', patch),
-      label: patchLabel(patch),
-      coalesce: opts.continuous === true,
-    });
-    this.schedule(opts.continuous === true);
+    this.applyProject(
+      next,
+      coalesceKey('post', patch),
+      patchLabel(patch),
+      opts.continuous === true,
+    );
   }
 
   toggleVisible(layerId: string): void {
@@ -658,7 +669,21 @@ export class Store {
   }
 
   setStatus(status: string): void {
-    this.state = { ...this.state, status };
+    this.state = { ...this.state, status, statusIsError: false };
+    this.emit('status');
+  }
+
+  /**
+   * Report a failure.
+   *
+   * Same slot as {@link setStatus}, flagged — the top bar then paints it in the
+   * danger colour and lets it wrap instead of ellipsing it away in the same
+   * grey as "Rendered in 329 ms". Ten export/import catch branches land here,
+   * and a truncated `DXF export failed: RangeError: Invalid array length while
+   * writing layer skica hatchi` is exactly the message that has to survive.
+   */
+  setError(status: string): void {
+    this.state = { ...this.state, status, statusIsError: true };
     this.emit('status');
   }
 
