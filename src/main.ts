@@ -1078,8 +1078,11 @@ if (wantsSample()) {
     preset: requestedPreset(),
     page: requestedPage(),
   }).catch((err: unknown) => {
-    panel.setStatus(`Failed to load ${SAMPLE_URL}: ${String(err)}`);
-    console.error(err);
+    // The sample is not shipped in public builds (GitHub Pages): fall back to
+    // the empty state with an Open-PDF hint instead of an error.
+    panel.setStatus(`Sample ${SAMPLE_URL} is not available here — open a PDF to start.`);
+    console.warn('sample not available:', err);
+    void refreshStartPanel({ show: true });
   });
 } else {
   // Nothing to load: show the empty state, with whatever sessions survive.

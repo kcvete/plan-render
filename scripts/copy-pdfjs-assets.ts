@@ -7,6 +7,7 @@
  *    only serves `public/`, so the sample plan is copied in too.
  */
 import { cp, mkdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,5 +25,9 @@ console.log(`copied pdf.js standard_fonts + cmaps -> ${dest}`);
 
 const samplesSrc = join(projectRoot, 'samples');
 const samplesDest = join(projectRoot, 'public', 'samples');
-await cp(samplesSrc, samplesDest, { recursive: true });
-console.log(`copied samples -> ${samplesDest}`);
+if (existsSync(samplesSrc)) {
+  await cp(samplesSrc, samplesDest, { recursive: true });
+  console.log(`copied samples -> ${samplesDest}`);
+} else {
+  console.log('no samples/ dir — skipping (public builds ship without the sample plan)');
+}

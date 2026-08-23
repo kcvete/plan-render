@@ -42,3 +42,9 @@ runs, 6 images, 631 optional-content blocks, all 11 layers attributed).
 `src/engine`, `src/ui` and `src/assets` are being built in parallel;
 `src/main.ts` is a wiring stub that currently paints the raw vector art via
 `src/devPreview.ts`.
+
+## Deploy to GitHub Pages
+
+The app is fully static (Vite build, pdf.js worker, IndexedDB) and uses a relative `base: './'`, so it runs from any sub-path. `.github/workflows/pages.yml` builds on every push to `main` and deploys `dist/` with `actions/deploy-pages`. In the repo settings set **Pages → Source: GitHub Actions** once.
+
+The sample plan (`samples/`) is not part of the public repository; `?sample=1` falls back to the empty state online. Keep your own `samples/tloris.pdf` locally for `npm run screenshot` and the tests.
