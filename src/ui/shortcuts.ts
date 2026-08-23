@@ -72,6 +72,8 @@ function cheatsheet(presetKeys: number): readonly (readonly [string, string])[] 
 
 export function installShortcuts(store: Store, panelApi: ShortcutPanelApi): () => void {
   let sheet: HTMLElement | null = null;
+  /** Whatever had focus when the sheet opened, so Esc gives it back. */
+  let sheetOpener: HTMLElement | null = null;
   /**
    * The visibility map solo hid, so ⇧H can put it back. Scoped to this install
    * rather than to the module, so a fresh panel never resurrects a stale solo.
@@ -102,14 +104,23 @@ export function installShortcuts(store: Store, panelApi: ShortcutPanelApi): () =
       { class: 'pr-shortcuts', attrs: { role: 'dialog', 'aria-label': 'Keyboard shortcuts' } },
       card,
     );
-    on(overlay, 'click', () => void hideSheet());
+    // The card is focusable so opening the sheet actually moves focus into
+    // it — a role=dialog nobody is looking at announces nothing.
+    card.tabIndex = -1;
+    on(overlay, 'click', (ev) => {
+      // Only the backdrop dismisses. A click anywhere on the card used to
+      // close it, which made the text it shows impossible to select.
+      if (ev.target === overlay) void hideSheet();
+    });
     return overlay;
   }
 
   function showSheet(): void {
     if (sheet) return;
+    sheetOpener = document.activeElement as HTMLElement | null;
     sheet = buildSheet();
     panelApi.root.appendChild(sheet);
+    sheet.querySelector<HTMLElement>('.pr-shortcuts-card')?.focus();
   }
 
   /** `true` when there was a sheet to close. */
@@ -117,6 +128,8 @@ export function installShortcuts(store: Store, panelApi: ShortcutPanelApi): () =
     if (!sheet) return false;
     sheet.remove();
     sheet = null;
+    sheetOpener?.focus?.();
+    sheetOpener = null;
     return true;
   }
 

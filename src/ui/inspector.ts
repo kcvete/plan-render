@@ -223,7 +223,15 @@ function disposeTree(): void {
   }
 }
 
-/** A dismissable modal card. Returns its close function. */
+/**
+ * A dismissable modal card. Returns its close function.
+ *
+ * Modal to the keyboard as well as to the eye: it is a labelled
+ * `role=dialog`, focus moves into it on open and back to whatever opened it
+ * on close, and Tab cycles inside it instead of walking the page behind.
+ * Without that a screen-reader user is dropped into a dialog they were never
+ * told about, with the whole app still tabbable underneath.
+ */
 function modal(title: string, body: HTMLElement, foot: HTMLElement): () => void {
   const card = el(
     'div',
@@ -233,17 +241,46 @@ function modal(title: string, body: HTMLElement, foot: HTMLElement): () => void 
     el('div', { class: 'pr-modal-foot' }, foot),
   );
   const backdrop = el('div', { class: 'pr-modal-backdrop' }, card);
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-label', title);
+  const opener = document.activeElement as HTMLElement | null;
+  const focusable = (): HTMLElement[] =>
+    [...card.querySelectorAll<HTMLElement>('button, input, select, textarea, [tabindex]')].filter(
+      (c) => !c.hasAttribute('disabled') && c.tabIndex !== -1,
+    );
   const offKey = on(document.body, 'keydown', (ev) => {
-    if (ev.key === 'Escape') close();
+    if (ev.key === 'Escape') {
+      close();
+      return;
+    }
+    if (ev.key !== 'Tab') return;
+    const list = focusable();
+    if (list.length === 0) return;
+    const first = list[0];
+    const last = list[list.length - 1];
+    const at = document.activeElement;
+    if (!card.contains(at)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first).focus();
+    } else if (ev.shiftKey && at === first) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && at === last) {
+      ev.preventDefault();
+      first.focus();
+    }
   });
   function close(): void {
     offKey();
     backdrop.remove();
+    opener?.focus?.();
   }
   on(backdrop, 'click', (ev) => {
     if (ev.target === backdrop) close();
   });
   document.body.appendChild(backdrop);
+  focusable()[0]?.focus();
   return close;
 }
 
