@@ -3,12 +3,16 @@
 Owner: **engine agent**. Contract: [`../../CONTRACTS.md#5-renderer-contract-srcengine`](../../CONTRACTS.md).
 
 ```ts
-import { createRenderer, render, exportPng, setAssetProvider } from './engine';
+import { createRenderer, exportPngWith, setAssetProvider } from './engine';
 
 const renderer = await createRenderer(doc);            // (doc, {preferWebGL?})
 const { canvas } = await renderer.render(project, { dpi: 96 });
-const blob = await exportPng(doc, project, { dpi: 200 });
+const blob = await exportPngWith(renderer, project, { dpi: 200 });
 ```
+
+`sharedRenderer(doc)` is the same thing memoised per document, which is what
+the app and every harness actually use — construction buckets 48k items and
+spins up a WebGL context, so one per `render()` would dominate a session.
 
 ## Pipeline
 
@@ -21,7 +25,7 @@ background  →  layer 0 … layer n  →  grain + vignette  →  post grade
 
 | file | role |
 | --- | --- |
-| `renderer.ts` | orchestration, per-layer passes, tiling, `createRenderer` / `render` |
+| `renderer.ts` | orchestration, per-layer passes, tiling, caches, `createRenderer` / `sharedRenderer` / `PlanRenderer` |
 | `layerPaint.ts` | the hot loop: run-batched `fill()` / `stroke()`, text, closed-path flags |
 | `effects.ts` | feather, inner shadow, drop shadow, grain — mask algebra over a layer buffer |
 | `blur.ts` | separable gaussian; WebGL2 backend + `ctx.filter` / box-blur fallback |
@@ -30,7 +34,7 @@ background  →  layer 0 … layer n  →  grain + vignette  →  post grade
 | `post.ts` | exposure / contrast / saturation / temperature, as `ImageData` maths |
 | `tiles.ts` | tile and band planning with the effect padding margin |
 | `png.ts` | streaming PNG encoder (`CompressionStream` → IDAT) |
-| `export.ts` | `exportPng`, banded so a 200 dpi export never needs a full canvas |
+| `export.ts` | `exportPngWith`, banded so a 200 dpi export never needs a full canvas |
 | `assets.ts` | swappable texture/sprite provider + cache |
 | `fallbackAssets.ts` | the engine's own procedural art, used until `src/assets` is injected |
 

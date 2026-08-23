@@ -9,7 +9,7 @@ Owner: **ui agent**. Contract: [`../../CONTRACTS.md#7-ui-contract-srcui`](../../
 export function createPlanPanel(cb: PlanPanelCallbacks): PlanPanel;
 
 // src/ui/presets.ts
-export const moody, blueprint, paper, flat, night: Preset;
+export const moody, blueprint, paper, flat, night, original: Preset;
 export const presets: Record<string, Preset>;
 export const presetOptions: readonly (readonly [id, label])[];
 
@@ -25,7 +25,7 @@ export function createStore(opts?): Store;    // immutable Project edits + coale
 const panel = createPlanPanel({
   onProjectChange(project) { current = project; panel.invalidate(); },  // coalesced already
   onPresetImport(project) { current = project; },
-  onExport(dpi) { void exportPng(doc, current, { dpi }); },
+  onExport(dpi) { void exportPngWith(renderer, current, { dpi }); },
   onOpenFile(file) { return open(file); },        // panel does not parse PDFs
   onRender(req) {                                  // rAF on pan/zoom, ~110 ms after edits
     void renderer.renderTo(req.canvas, current, {
@@ -39,8 +39,8 @@ panel.applyPresetById('moody');   // or panel.setProject(project)
 ```
 
 `PlanPanel` adds `store`, `canvas`, `renderRequest()`, `invalidate()`,
-`applyPresetById()`, `setStatus()`, `setBusy()`, `fit()` on top of the `Panel`
-contract. Nothing was added to `src/types.ts`.
+`applyPresetById()`, `setStatus()`, `setError()`, `setBusy()`, `setHint()`,
+`fit()` on top of the `Panel` contract. Nothing was added to `src/types.ts`.
 
 Optional: `setTextureThumbProvider()` (src/ui/textureThumbs.ts) swaps the built-in
 approximate swatches in the texture dropdown for real previews rendered from

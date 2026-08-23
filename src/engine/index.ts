@@ -1,9 +1,10 @@
 /**
  * `src/engine` public surface.
  *
- * The three exports the contract names — `createRenderer`, `render`,
- * `exportPngWith` — plus the asset injection point and a few diagnostics the UI and
- * the test harness use.
+ * The entry points the contract names — `createRenderer` / `sharedRenderer`
+ * for a renderer, `PlanRenderer.render` for a frame, `exportPngWith` for a
+ * PNG — plus the asset injection point and a few diagnostics the UI and the
+ * test harnesses use.
  */
 
 export { createRenderer, sharedRenderer, soloProject, PlanRenderer, DEFAULT_MAX_TILE } from './renderer';

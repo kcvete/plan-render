@@ -1,12 +1,14 @@
 # Plan Render — module contracts
 
-This document is the working agreement between the agents building Plan Render in
-parallel. **`src/types.ts` is the normative source**; this file explains the
-intent, the ownership boundaries, and the facts about the sample plan that the
-styling work depends on.
+This document is the working agreement between the modules of Plan Render, which
+were built in parallel and still keep their boundaries. **`src/types.ts` is the
+normative source**; this file explains the intent, the ownership boundaries, and
+the facts about the sample plan that the styling work depends on.
 
-Everything here is already compiling: `npm run typecheck` is clean, and
-`npm run dump-layers` / `npm run screenshot` both run end-to-end today.
+Everything described here is built and shipping: `npm run typecheck` is clean and
+`npm run build` produces the deployed app. The harnesses in `scripts/` —
+`dump-layers`, `screenshot`, `test:engine`, `test:ui`, `test:pdf-export`,
+`dxf-check` — all run end-to-end today.
 
 > **On the visual target:** `samples/STYLE-NOTE.md` is authoritative and
 > supersedes any "dark moody" wording in task prompts — the look is a *light*
@@ -19,22 +21,32 @@ Everything here is already compiling: `npm run typecheck` is clean, and
 
 | Path | Owner | Status |
 | --- | --- | --- |
-| `src/types.ts` | **core (done)** | Frozen-ish. Additive changes welcome; announce breaking ones. |
-| `src/core/pdfLayers.ts` | **core (done)** | PDF → `PlanDocument`. Verified byte-exact against the sample. |
-| `src/core/path.ts` | **core (done)** | `PathData` helpers, flattening, circle detection. |
-| `src/core/matrix.ts` | **core (done)** | Affine helpers. |
-| `src/core/loadPdf.ts` | **core (done)** | Bytes → `PlanDocument`. |
-| `src/core/project.ts` | **core (done)** | Style defaults, sparse presets, JSON import/export. |
-| `src/core/pdfWorker.ts` | **core (done)** | Browser worker + font/cmap URLs. |
-| `src/engine/*` | **engine agent** | Renderer, layer compositing, effects, symbols, PNG export. |
-| `src/assets/*` | **assets agent** | Procedural textures + tree sprites. |
-| `src/ui/*` | **ui agent** | Layer panel, style controls, presets (incl. `moody`). |
-| `src/main.ts` | **integrator** | Currently a stub; keep the `window.planRender` shape. |
-| `src/devPreview.ts` | **integrator** | Temporary raw-vector preview. Delete once the engine lands. |
-| `scripts/screenshot.ts` | **integrator** | Works today; wire it to `applyPreset` / `exportPng`. |
+| `src/types.ts` | **core** | Frozen-ish. Additive changes welcome; announce breaking ones. |
+| `src/core/pdfLayers.ts` | **core** | PDF → `PlanDocument`. Verified byte-exact against the sample. |
+| `src/core/path.ts` | **core** | `PathData` helpers, flattening, circle detection. |
+| `src/core/matrix.ts` | **core** | Affine helpers. |
+| `src/core/loadPdf.ts` | **core** | Bytes → `PlanDocument`. |
+| `src/core/project.ts` | **core** | Style defaults, sparse presets, sub-rules, clip, annotations, JSON import/export. |
+| `src/core/labels.ts` | **core** | Text-label model, sanitiser, and the `labelBox()` geometry the painter and the hit test share. |
+| `src/core/lru.ts` | **core** | Cost-bounded LRU. Dependency-free, because `src/engine` and `src/assets` both use it. |
+| `src/core/pdfWorker.ts` | **core** | Browser worker + font/cmap URLs. |
+| `src/engine/*` | **engine** | Renderer, layer compositing, effects, symbols, the annotation IR, PNG export. |
+| `src/export/*` | **export** | Layered PDF (`pdfExport.ts`) and DXF (`dxfExport.ts` + `dxfWriter.ts`). §9. |
+| `src/assets/*` | **assets** | Procedural textures + tree sprites, plus the user's imported art. |
+| `src/ui/*` | **ui** | Panel, layer list, inspector, viewport, store + history, presets (incl. `moody`). |
+| `src/main.ts` | **integrator** | The whole app wiring; owns the `window.planRender` shape (§7). |
+| `src/assetWorker.ts` | **integrator** | Runs the `src/assets` generators off the main thread. Same code, same pixels. |
+| `scripts/*` | **integrator** | Headless harnesses: screenshot, engine / UI / history checks, PDF and DXF checks. |
 
 Do not edit files you do not own. If you need something from another module,
 add it to `src/types.ts` (types only) and say so.
+
+The one hard boundary is `src/engine` ↛ `src/assets`: the engine ships fallback
+art and takes the real generators through `setAssetProvider` (§6). `src/export`
+is downhill of both — it reads `src/core` and calls the engine for the rasters a
+vector cannot express — and nothing imports *it* except `src/ui/topbar.ts`, by
+dynamic `import()` so `pdf-lib` and `fflate` stay out of the entry chunk, and the
+harnesses in `scripts/`.
 
 ---
 
@@ -76,10 +88,8 @@ Use the helpers in `src/core/path.ts` rather than decoding by hand:
 buildPath2D(data)            // -> Path2D
 replayPath(data, ctx)        // replay onto any CanvasPath (incl. Path2D, ctx)
 toPathSegments(data)         // -> readable PathSeg[] (debug / export)
-fromPathSegments(segs)       // inverse
 pathBounds(data)             // control-point-hull Rect (never too small)
 flattenPath(data, steps?)    // -> Float64Array of [x,y,...]
-countSubpaths(data)
 detectCircle(data, opts?)    // -> CircleInfo | null
 ```
 
@@ -144,7 +154,8 @@ Build a `Map<layerId, PlanItem[]>` once, at renderer construction — do not fil
 five blocks plus `visible` / `opacity` and two additive top-level fields:
 
 ```ts
-fill:    { mode:'none'|'color'|'texture', color, textureId, scale, rotation, opacity, blend, tint }
+fill:    { mode:'none'|'color'|'texture'|'pattern', color, textureId, scale, rotation,
+           opacity, blend, tint, pattern?, tintMode? }
 stroke:  { enabled, color, width, dash:number[], opacity, blend, useSourceWidth, mode? }
 text:    { visible, mode:'source'|'color', color, opacity,
            fontFamily:'sans'|'serif'|'mono', sizeScale, upright,
@@ -164,6 +175,22 @@ Semantics the engine must honour:
   what makes an un-styled document render like the original. `'color'` overrides
   with `fill.color`; `'texture'` paints `textureId`, tinted towards `fill.color`
   by `fill.tint`.
+* `fill.mode === 'pattern'` paints a procedural **vector hatch** — `PatternStyle`,
+  one of `lines` / `crosshatch` / `dots` / `grid` / `brick` / `ansi31` / `ansi37`
+  — instead of a bitmap tile. It is anchored to page coordinates exactly like a
+  texture, so it neither swims when the view zooms nor changes density between
+  the preview and a 200 dpi export, and it reuses the fill's own knobs: `color`
+  is the ink, `opacity` the alpha, `blend` the composite, `scale` multiplies
+  `spacing` and `rotation` is added to `angle`. Unset, `pattern` reads as
+  `defaultPattern()`.
+* `fill.tintMode` picks *how* `tint` applies `color` over a texture.
+  `'palette'` (the default when unset) re-tints every texel the way
+  `src/assets/raster.ts#retint` re-tints a recipe's palette — the target's
+  hue/saturation/**lightness** are adopted and each texel keeps its offset from
+  the tile's mean — so tinting towards white lightens the tile and keeps its
+  contrast. `'hue'` is the older Canvas `'color'` composite, which preserves
+  luminance and merely desaturates; it is kept because presets were authored
+  against it.
 * `stroke.useSourceWidth` → use `item.lineWidth`; otherwise `stroke.width`.
   `stroke.enabled === false` hides strokes entirely (the "hide" requirement).
   `stroke.mode` picks the colour source; left unset the engine infers it, so a
@@ -224,7 +251,20 @@ items paint does not change a pixel**, and a rule that recolours changes only
 what it claimed. See `passesFor` in `src/engine/renderer.ts`.
 
 `Project` = `{ version: 1, name, styles: Record<layerId, LayerStyle>, background,
-order: layerId[], post, layerNames? }`.
+order: layerId[], post, layerNames?, clip?, assets?, annotations?, scale?,
+recentColors? }`. Everything from `layerNames` on is additive — an older preset
+file simply has none — so consumers go through the resolvers in
+`src/core/project.ts` (`activeClip`, `resolveAnnotations`, `planScale`) rather
+than reading those fields directly.
+
+`clip` is the one that changes the shape of the whole render: it names a
+boundary layer (by `layerName` in a preset, by `layerId` once concrete),
+rasterises that layer's closed paths into a mask — under `FillOverride`
+semantics, because a CAD site boundary is routinely a single *stroke-only*
+polyline — and applies the mask to every pass `affectsLayers` selects
+(`'fills'`, `'all'`, or an explicit list of `layerId` / layer name /
+`name#ruleId`). Its `shadow` is cast by the mask itself, once, under the whole
+stack, which is the thing a per-layer `dropShadow` on the boundary cannot do.
 
 `layerNames` is a `layerId -> name` map written alongside the id-keyed `styles`
 and `order`. Ids are pdf.js OCG object ids and only stable within one loaded
@@ -244,17 +284,27 @@ import { applyPreset, type Preset } from '../core/project';
 export const moody: Preset = {
   name: 'Moody',
   // Light sage on white paper — see samples/STYLE-NOTE.md, §6 below.
-  background: { mode: 'color', color: '#ffffff', vignette: 0, grain: 0.03 },
+  background: { mode: 'color', color: '#ffffff', vignette: 0, grain: 0.05 },
+  // The plate is cut to the site boundary and floats on the paper.
+  clip: { enabled: true, layerName: 'območje', mode: 'inside',
+          feather: 6, fillOverride: 'closed' },
   layers: {
-    '*': { stroke: { enabled: false } },
-    'skica hatchi': { fill: { mode: 'texture', textureId: 'sage', opacity: 0.95 } },
-    'plastnice1m': { stroke: { enabled: true, color: '#f4f1e8', width: 0.6, opacity: 0.4 } },
-    'vodotoki': { fill: { mode: 'color', color: '#7f95a6' } },
-    'vegetacija': { symbols: { mode: 'trees', spriteSet: 'mixed', minRadius: 2.5 } },
+    // Start from "nothing paints"; each layer opts its own paint back in.
+    '*': { stroke: { enabled: false }, fill: { mode: 'none' } },
+    // The ground plane is the *boundary* layer, not the hatch layer — one
+    // stroke-only closed polyline, so it needs 'closed' to fill at all (§8).
+    'območje': { fillOverride: 'closed',
+                 fill: { mode: 'texture', textureId: 'sage', color: '#96a67c',
+                         tint: 0.42, scale: 1.2 } },
+    'plastnice1m': { stroke: { enabled: true, color: '#f6f2e6', width: 0.55, opacity: 0.5 } },
+    'vodotoki': { stroke: { enabled: true, mode: 'color', color: '#6b8193', width: 0.6 } },
+    'vegetacija': { symbols: { mode: 'trees', spriteSet: 'broadleaf',
+                               minRadius: 2.5, minCircularity: 0.58 } },
     'objekti': { fill: { mode: 'color', color: '#fbfaf7' } },
     // ...
   },
-  order: ['skica hatchi', 'plastnice1m', 'vodotoki', 'vegetacija', 'objekti'],
+  order: ['območje', 'plastnice1m', 'skica hatchi', 'vodotoki', 'objekti',
+          'skica', 'vegetacija'],
 };
 
 const project = applyPreset(doc, moody);   // -> concrete, id-keyed Project
@@ -329,6 +379,10 @@ renderer per `PlanDocument` so the raster and batch caches survive between
 frames. `createRenderer` is the escape hatch for a caller that wants to
 `dispose()` on its own schedule; the headless harnesses in `scripts/` use it.
 
+PNG is the only output the engine writes itself. The layered-PDF and DXF writers
+live in `src/export/*` and drive this same renderer for the parts a vector
+cannot express — §9.
+
 ```ts
 interface Renderer {
   readonly doc: PlanDocument;
@@ -359,22 +413,28 @@ Requirements:
    past Chrome's 16384-px and ~256 MB canvas-area limits once you add per-layer
    buffers. Render in tiles with a padding margin of at least
    `max(feather, dropShadow.blur + |offset|) * scale` so effects don't seam, then
-   stitch. `exportPng` must not allocate the full-size canvas when tiling.
+   stitch. `exportPngWith` must not allocate the full-size canvas when tiling —
+   it works in bands and streams them into the PNG encoder.
 3. **Never block the main thread for a whole export.** Yield between tiles and
    report `onProgress`; honour `signal`.
 4. **Determinism.** Same `(doc, project, dpi, viewport)` → same pixels. Seed all
    noise from `project`/`style` seeds, never `Math.random()`.
 5. **Preview path** should stay interactive at ~1000-px-wide viewports on this
    document. `preview: true` may drop `grain`, `innerShadow` and feather.
-6. WebGL2 is preferred for blur/shadow at export sizes; Canvas2D is an
-   acceptable first implementation as long as the API above is unchanged.
+6. WebGL2 is preferred for blur/shadow at export sizes. `createBlurBackend`
+   takes it when a `webgl2` context comes back and falls back to `ctx.filter` /
+   a box blur otherwise; `preferWebGL: false` forces the Canvas2D path. The API
+   above is the same either way.
 
 ---
 
 ## 6. Assets contract (`src/assets/*`)
 
-Everything is **procedural and self-contained** — no network, no binary files in
-the repo, no external images.
+Everything the built-in presets draw is **procedural and self-contained** — no
+network, no binary files in the repo, no external images. The one exception is
+art the *user* imports: still no network — the bytes come off their own disk —
+but the pixels are theirs, so they live in IndexedDB keyed by content hash
+(`src/assets/imported.ts`) rather than being synthesised from a seed.
 
 ```ts
 export const generateTexture: GenerateTexture;
@@ -385,14 +445,24 @@ export const generateTreeSprites: GenerateTreeSprites;
 // TreeSprite = { canopy: ImageBitmap; shadow: ImageBitmap; radius: number }
 ```
 
-* `TextureId` = `'sage' | 'grass' | 'meadow' | 'sand' | 'water' | 'soil' |
+* `BuiltinTextureId` = `'sage' | 'grass' | 'meadow' | 'sand' | 'water' | 'soil' |
   'gravel' | 'paper' | 'concrete' | 'canopy' | 'moody-green'`. `sage` is the one
   the reference render leans on; `moody-green` is for the optional dark variant.
+* `TextureId` = `BuiltinTextureId | CustomAssetId`, where a `CustomAssetId` is
+  the literal `custom:` plus the first 16 hex digits of the SHA-256 of the
+  user's own image. Content addressing is the whole point: two projects that use
+  the same PNG share one copy, and re-importing it on another machine resolves
+  to the same id. A project references imported art by hash alone unless it is
+  exported "with images", which inlines the source bitmaps into `Project.assets`
+  as data URLs. `SeamlessMode` picks how such a bitmap is made to tile —
+  `'blend'` (offset by half a tile, then heal the cross seam), `'mirror'`, or
+  `'none'` for art that already tiles.
 * Textures must **tile seamlessly** (wrap noise on a torus, or mirror) and
   `size` must be a power of two so WebGL can use `REPEAT`.
-* `SpriteSetId` = `'broadleaf' | 'conifer' | 'olive' | 'shrub' | 'mixed'`.
-  Canopy art is drawn centred with a soft alpha edge; `shadow` is a separate,
-  blurrier blob the engine offsets underneath.
+* `BuiltinSpriteSetId` = `'broadleaf' | 'conifer' | 'olive' | 'shrub' | 'mixed'`,
+  and `SpriteSetId` widens it with `CustomAssetId` the same way. Canopy art is
+  drawn centred with a soft alpha edge; `shadow` is a separate, blurrier blob the
+  engine offsets underneath.
 * Same `seed` → same bytes, every time.
 * Cache by `(kind, seed, size, color)`; generation happens once per session.
 
@@ -436,7 +506,9 @@ at the tile's own lowest frequency.
 
 The preset targeting this **must still be named `moody`** in code (the screenshot
 harness and existing wiring reference that id) even though its look is the light
-sage style. A separate dark variant may be added as `night`.
+sage style. The dark variant this section allowed for exists beside it as
+`night`; `blueprint`, `paper` and `flat` are the other built-ins, and `original`
+is the empty one (§4).
 
 ---
 
@@ -470,25 +542,46 @@ interface PanelCallbacks {
   Treat `Project` as immutable; emit a copy.
 * Layer rows show `layer.name` and `layer.itemCount`, and reorder `project.order`.
 * Preset import/export goes through `serializeProject` / `parseProject`.
-* Also export the built-in presets (at minimum `moody`) as `Preset` objects from
-  `src/ui/presets.ts`, so `scripts/screenshot.ts` can apply them headlessly.
+* Also export the built-in presets — `moody`, `night`, `blueprint`, `paper`,
+  `flat`, `original`, plus the `presets` / `presetOptions` / `presetById`
+  registry — as `Preset` objects from `src/ui/presets.ts`, so
+  `scripts/screenshot.ts` can apply them headlessly.
 * Continuous controls (sliders) should debounce/rAF-coalesce `onProjectChange`;
   the renderer re-render is the expensive part.
 
-`src/main.ts` must keep exposing:
+`src/main.ts` must keep exposing `PlanRenderApi` (declared there, next to the
+`window.planRender = api` that installs it):
 
 ```ts
 window.planRender = {
   open(source: string | ArrayBuffer, opts?: { preset?: string | null }): Promise<void>;
-  applyPreset?(name: string): Promise<void>;
-  exportPng?(dpi: number): Promise<string>;   // data: URL
-  exportAllPresets?(dpi: number): Promise<number>;  // one PNG per preset, zipped
-  setPage?(page: number): Promise<void>;      // multi-page PDFs, 1-based
+  applyPreset(name: string): Promise<void>;
+  exportPng(dpi: number): Promise<string>;          // data: URL
+  exportAllPresets(dpi: number): Promise<number>;   // one PNG per preset, zipped
+  setPage(page: number): Promise<void>;             // multi-page PDFs, 1-based
+  importProject(json: string): Promise<void>;
+  render(): Promise<number>;                        // full-quality repaint, ms
+  fit(): void;
+  clearCaches(): void;                              // drop the raster + geometry caches
+  undo(): Promise<boolean>;
+  redo(): Promise<boolean>;
+  sealHistory(): void;                              // close the coalescing group
+  saveNow(): Promise<void>;
+  savedProject(): Promise<string | null>;
+  recentSessions(): Promise<{ hash; name; savedAt; hasThumb }[]>;
+  clearSessions(): Promise<void>;
   readonly pageCount: number;
   readonly pageIndex: number;
+  readonly labels: readonly unknown[];
   readonly doc: PlanDocument | null;
   readonly project: Project | null;
-  readonly ready: boolean;                     // true once a frame is painted
+  readonly ready: boolean;                          // true once a frame is painted
+  readonly presetIds: string[];
+  readonly timings: Timings;                        // load / render / export, for perf.ts
+  readonly profile: unknown;                        // last frame's stage breakdown
+  readonly history: { canUndo; canRedo; index; length; undoLabel; redoLabel };
+  readonly sessionState: string;                    // 'restored' when reopened from the store
+  profileSync: boolean;                             // flush after each stage so `profile` is attributable
 };
 ```
 
@@ -496,8 +589,11 @@ URL parameters `src/main.ts` honours on boot: `?sample=1` (load the sample),
 `?preset=<id>` (open it under that preset; `original` = none), `?page=<n>`
 (open that sheet), `?fresh=1` (ignore and do not write the session store).
 
-`scripts/screenshot.ts` drives exactly this and degrades gracefully while
-`applyPreset` / `exportPng` are still missing.
+This is a contract, not a convenience: `screenshot`, `ui-check`, `history-test`,
+`perf`, `tune`, `rule-order-check` and `custom-texture-check` all drive the app
+through it — `screenshot` touches nothing else at all, and the ones that do click
+real controls still read their results back from here. Additive changes are fine;
+removing or renaming a member breaks a harness.
 
 ---
 
@@ -588,7 +684,104 @@ with a 2,472 × 1,415 pt wedge hanging off the south-west corner.
 
 ---
 
-## 9. Commands
+## 9. Export contract (`src/export/*`)
+
+PNG is the engine's own business (§5). The other two deliverables — a **layered
+PDF** and a **DXF** — live here, because each is a second *serialisation* of the
+styled document rather than another way to draw it. Both are reached by dynamic
+`import()` from `src/ui/topbar.ts`, so `pdf-lib` and `fflate` never enter the
+entry chunk.
+
+```ts
+// src/export/pdfExport.ts
+export function exportLayeredPdf(doc, project, opts?): Promise<Blob>;
+export function exportLayeredPdfReport(doc, project, opts?): Promise<PdfExportReport>;
+export const ANNOTATION_LAYER_NAME = 'Annotations';
+
+// src/export/dxfExport.ts
+export function exportDxf(doc, project, opts?): Promise<DxfExportResult>;
+export function exportDxfZip(doc, project, opts?): Promise<{ blob; result; filename }>;
+export const renderLayerImageWithEngine: LayerImageRenderer;
+```
+
+### Layered PDF
+
+The point is what survives the trip into Illustrator or AutoCAD. Every CAD layer
+is recreated as an optional-content group carrying its **original name**, with
+its content inside an `/OC … BDC … EMC` block, so the layer panel there lists
+`plastnice1m`, `vegetacija`, `skica hatchi`, … exactly as the source did; and
+strokes, filled outlines and labels go out as real path and text operators
+(`m l c h`, `w`, `d`, `RG`, `Tj`), not pixels.
+
+A layer is expanded into the same passes the renderer paints — the base style
+plus one per `LayerStyle.rules` entry (§4) — and each pass lands in one of three
+modes:
+
+| mode | what gets written |
+| --- | --- |
+| `vector` | fills + strokes + text as PDF operators |
+| `hybrid` | textures/sprites as one raster image, strokes still vectors |
+| `raster` | one image — the pass has effects that bleed past its geometry |
+
+That per-pass split is what lets a layer keep its linework and labels live while
+one rule inside it (the pond's water texture and inner shadow, say) goes out as
+a small raster. `opacity` and `blend` are deliberately *not* baked in: a pass is
+rendered at opacity 1 in `normal` blend and re-composited through an `ExtGState`
+(`/ca`, `/CA`, `/BM`), inside a transparency-group form XObject so a group
+opacity behaves the way the renderer's pass buffer does rather than fading each
+path separately. Coordinates need no conversion — the page content opens with
+`1 0 0 -1 0 H cm` and every page-pt value below it is written unchanged.
+
+`PdfExportOptions.dpi` (default 150) sets the resolution of the *embedded
+rasters* only; the linework is resolution-free. `maxRasterPixels` (default
+24 Mpx) drops a layer's raster dpi instead of letting eleven 62-Mpx images into
+one file. `exportLayeredPdfReport` returns the per-layer
+mode / `vectorRuns` / `rasterPixels` breakdown that `npm run test:pdf-export`
+asserts on.
+
+### DXF
+
+`exportDxf` writes an AutoCAD 2018 (`AC1032`) ASCII drawing — the "give it back
+to the CAD" half of the tool.
+
+| source | DXF |
+| --- | --- |
+| OCG layer | `LAYER` table entry (colour `62`+`420`, linetype, lineweight, transparency, frozen/off) |
+| colour class inside a layer | `<layer>__<rrggbb>` sub-layer |
+| stroked path | `LWPOLYLINE` per subpath (closed flag preserved) |
+| filled path | `HATCH`, `SOLID` pattern, one boundary loop per subpath |
+| Bézier | flattened within `flattenTolerance` pt, or one cubic `SPLINE` per segment |
+| detected circle | `CIRCLE` |
+| text run | `TEXT` / `MTEXT` redrawn from `text.str` — never the PDF glyphs |
+| textured fill / tree sprites | per-layer PNG + `IMAGE` entity + `IMAGEDEF` |
+
+Layers are split by colour because §8's central fact — one OCG mixes several
+materials — is fatal here: a single DXF layer for `skica hatchi` could not be
+frozen without losing the meadows along with the 43,642 pink hatch strokes. Each
+distinct *resolved* colour (resolved through the sub-rules, so an item a rule
+claimed is coloured by that rule's style) becomes its own sub-layer, and the
+entities on it are BYLAYER.
+
+Units are paper by default: `1 pt = 25.4/72 mm`, `scaleDenominator` (500 for the
+sample's M 1:500) turns paper into ground, `units` picks `'mm'` or `'m'`.
+`Project.clip` is dropped on the way out — a clip cuts the *composite*, which a
+vector entity cannot carry, and a CAD deliverable wants the drawing whole.
+`includeHiddenStrokes` recovers linework the style switched off onto a frozen
+`<layer>__hidden` sub-layer; it is off by default because under the Moody preset
+that is the difference between a 3,000-entity file and a 47,000-entity one.
+
+The vector half touches no DOM: rasters come from an injected
+`LayerImageRenderer` (`renderLayerImageWithEngine` is the engine-backed one), so
+`npm run dxf` regenerates `samples/tloris.dxf` under Node with no canvas at all.
+`dxfWriter.ts` is the serialiser underneath — real handles on every record,
+owner back-pointers, the `BLOCK_RECORD` / `*Model_Space` pair, the `CLASSES`
+records `IMAGE` needs, a proper `OBJECTS` section — and it writes reals at a
+fixed six decimal places so the same input yields byte-identical output, which
+is §5's determinism rule applied to text.
+
+---
+
+## 10. Commands
 
 ```
 npm run dev            # copies pdf.js fonts/cmaps, then vite
@@ -602,6 +795,15 @@ npm run test:text      # label transforms + crops vs a pdf.js render -> out/crop
 npm run test:engine    # the engine assertions (scripts/engine-page.html) in chromium
 npm run test:ui        # shortcuts, the Original preset, labels, pages -> out/port/
 npm run test:history   # undo/redo + the session store
+npm run test:pdf-export # export the layered PDF in chromium, then re-open it with
+                       #   pdf.js -> out/export.pdf + out/export-check.png
+npm run dxf            # samples/tloris.pdf -> samples/tloris.dxf, + round-trip asserts
+npm run dxf-check      # render that DXF with a third-party reader -> out/dxf-check.svg
+npm run rule-order-check # the §4 guarantee: a no-op sub-rule changes no pixel
+npm run custom-texture # imported-texture round trip: import -> tile -> ground layer
+npm run preview-assets # every texture + sprite set, tiled 2x2 -> out/assets.png
+npm run perf           # interactive profile: extraction, a frame, drag/pan/zoom (PERF.md)
+npm run tune           # fast edit -> look loop: the live canvas at fit + two zooms
 npm run tile-blur      # tiled vs single-canvas at 200 dpi -> out/tile-blur/ (see PERF.md)
 ```
 
